@@ -365,6 +365,14 @@ EOF_DRAFT_PARSE
 	json_add_boolean supported 1
 	json_add_boolean rules_supported 1
 	json_add_boolean update_supported 1
+	# The settings card only needs the local package database, even when offline.
+	if [ -r /usr/libexec/device-access-update.sh ]; then
+		# shellcheck source=root/usr/libexec/device-access-update.sh
+		. /usr/libexec/device-access-update.sh
+		if detect_update_format; then
+			json_add_string installed_version "$(read_installed_version)"
+		fi
+	fi
 	json_add_boolean migration "$migration"
 	json_add_boolean legacy_firewall "$legacy_firewall"
 	json_add_boolean legacy_nikki "$legacy_nikki"

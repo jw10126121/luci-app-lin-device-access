@@ -63,6 +63,7 @@ const presenceNames = new Map([
 	['offline', '离线']
 ]);
 
+const sourceLabels = { dhcp: 'DHCP静态表', manual: '手动添加', router: '路由表' };
 const tableCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 function macSet(values) {
@@ -236,16 +237,19 @@ function normalizeDuid(value) {
 	return /^(?:[0-9a-f]{2}){2,}$/.test(duid) ? duid : null;
 }
 
-function deviceRows(leases, hosts, listed, online, neighbors) {
+function deviceRows({ leases, hosts, connections, online, addresses: neighbors }, listed) {
 	const devices = new Map();
 	const bindingsByDuid = new Map();
-	function getDevice(value) {
+	function getDevice(value, discovered = false) {
 		const mac = normalizeMac(value);
 		if (!mac)
 			return null;
 		if (!devices.has(mac))
 			devices.set(mac, { mac, bindingName: '', leaseName: '', addresses: new Set(), bound: false });
-		return devices.get(mac);
+		const device = devices.get(mac);
+		if (discovered)
+			device.discovered = true;
+		return device;
 	}
 
 	function applyBinding(device, host) {
@@ -283,7 +287,7 @@ function deviceRows(leases, hosts, listed, online, neighbors) {
 			const neighborMacs = new Set(addresses.map(ip => normalizeMac(neighbors[ip.split('/')[0]])).filter(Boolean));
 			const mac = normalizeMac(lease.macaddr) || (boundMacs.size === 1 ? [...boundMacs][0] : null) ||
 				(neighborMacs.size === 1 ? [...neighborMacs][0] : null);
-			const device = getDevice(mac);
+			const device = getDevice(mac, true);
 			if (!device)
 				continue;
 			for (const { host, macs } of bindings) {
@@ -299,7 +303,7 @@ function deviceRows(leases, hosts, listed, online, neighbors) {
 	}
 
 	for (const [ip, mac] of Object.entries(neighbors)) {
-		const device = getDevice(mac);
+		const device = getDevice(mac, true);
 		if (!device)
 			continue;
 		if (![...device.addresses].some(address => address.split('/')[0] === ip))
@@ -309,9 +313,12 @@ function deviceRows(leases, hosts, listed, online, neighbors) {
 	for (const mac of listed)
 		getDevice(mac);
 
+	for (const mac of Object.keys(connections))
+		getDevice(mac, true);
+
 	for (const [mac, present] of Object.entries(online)) {
 		if (present === true)
-			getDevice(mac);
+			getDevice(mac, true);
 	}
 
 	return [...devices.values()]
@@ -378,6 +385,7 @@ return view.extend({
 		this.presenceFilter = '';
 		this.connectionFilter = '';
 		this.networkFilter = '';
+		this.sourceFilter = '';
 		this.sortKey = null;
 		this.sortDirection = 1;
 		this.working = false;
@@ -598,6 +606,7 @@ return view.extend({
 				if (result.stage)
 					this.showProgress(result);
 			}, '正在重新连接路由器，等待更新结果');
+			this.state.installed_version = installed.version;
 			ui.showModal('插件更新完成', [
 				E('p', [`已安装 ${installed.version}。请重新加载页面以使用新版本。`]),
 				E('div', { class: 'button-row' }, [
@@ -940,6 +949,13 @@ return view.extend({
 		ui.showModal(editing ? '编辑设备' : '添加设备', [form], 'device-access-editor-modal');
 	},
 
+	sourceCell({ sources }) {
+		return E('td', { class: 'td device-access-source' }, [
+			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '记录来源'),
+			E('span', { class: 'device-access-sources' }, sources.map(key => E('span', sourceLabels[key])))
+		]);
+	},
+
 	networkCell({ network, rule }) {
 		const effective = network === 'default' ? (this.mode === 'deny' ? 'restricted' : 'allowed') : network;
 		return E('td', { class: 'td device-access-access' }, E('div', { class: 'da-network-summary' }, [
@@ -1026,12 +1042,12 @@ return view.extend({
 
 	drawTable(changedDevice) {
 		const query = normalizeMac(this.search) || this.search.trim().toLowerCase();
-		const { leases, hosts, connections, online, ssids, addresses } = this.devices;
-		const filtered = query || this.presenceFilter || this.connectionFilter || this.networkFilter;
+		const { connections, online, ssids } = this.devices;
+		const filtered = query || this.presenceFilter || this.connectionFilter || this.networkFilter || this.sourceFilter;
 		const configured = [...this.manualMacs, ...this.selections.default, ...this.selections.whitelist,
 			...this.selections.blacklist, ...Object.keys(this.records.names)];
-		const listed = [...configured.filter(mac => !this.records.removed[mac]), ...Object.keys(connections)];
-		const allDevices = deviceRows(leases, hosts, listed, online, addresses);
+		const listed = configured.filter(mac => !this.records.removed[mac]);
+		const allDevices = deviceRows(this.devices, listed);
 		this.devicesByMac = new Map(allDevices.map(device => [device.mac, device]));
 		const devices = allDevices.map(device => {
 			const connection = connections?.[device.mac] ?? 'unknown';
@@ -1041,10 +1057,17 @@ return view.extend({
 			const rule = active ? deviceRule(this.selections, device.mac) : '';
 			const network = rule === 'whitelist' ? 'allowed' : rule === 'blacklist' ? 'restricted' : 'default';
 			const manualName = active ? this.records.names[device.mac] : '';
-			const manual = active && (this.manualMacs.has(device.mac) || Boolean(rule || manualName));
+			const manual = active && (this.manualMacs.has(device.mac) || (!device.bound && Boolean(rule || manualName)));
+			const sources = [];
+			if (device.bound)
+				sources.push('dhcp');
+			if (manual)
+				sources.push('manual');
+			if (device.discovered)
+				sources.push('router');
 			return {
 				...device,
-				manual, manualName,
+				manual, manualName, sources,
 				name: manualName || device.name,
 				secondaryName: manualName ? device.bindingName : '',
 				detectedName: device.name,
@@ -1075,6 +1098,7 @@ return view.extend({
 		const rows = devices.filter(device =>
 			(!this.presenceFilter || device.presence === this.presenceFilter) &&
 			(!this.networkFilter || device.network === this.networkFilter) &&
+			(!this.sourceFilter || device.sources.includes(this.sourceFilter)) &&
 			(!this.connectionFilter || device.connection === this.connectionFilter ||
 				(this.connectionFilter === 'unknown' && device.connection === 'wireless' && !device.ssid) ||
 				(device.connection === 'wireless' && device.ssid && `ssid:${device.ssid}` === this.connectionFilter)) &&
@@ -1099,6 +1123,8 @@ return view.extend({
 				const newlyManual = !changedDevice.manual && rows[index].manual;
 				Object.assign(changedDevice, rows[index]);
 				row.querySelector('.device-access-access').replaceWith(this.networkCell(changedDevice));
+				if (newlyManual)
+					row.querySelector('.device-access-source').replaceWith(this.sourceCell(changedDevice));
 				if (newlyManual && !changedDevice.bound && !this.devices.bindingError)
 					row.querySelector('.da-network-controls').append(this.removeButton(changedDevice));
 				return;
@@ -1115,6 +1141,7 @@ return view.extend({
 					['presence', '在线状态'], ['name', '主机名'], ['mac', 'MAC 地址'],
 					['ip', 'IP 地址'], ['connectionLabel', '连接方式']
 				].map(([key, title]) => this.sortHeader(key, title)),
+				E('th', { class: 'th device-access-source', scope: 'col' }, '记录来源'),
 				this.sortHeader('network', '联网状态'),
 				E('th', { class: 'th device-access-operations', scope: 'col' }, '操作')
 			]),
@@ -1163,11 +1190,11 @@ return view.extend({
 						class: 'device-access-pill',
 						'data-tone': connection === 'wireless' && !device.ssid ? 'unknown' : connection
 					}, [device.connectionLabel])),
-					this.networkCell(device), this.operationCell(device)
+					this.sourceCell(device), this.networkCell(device), this.operationCell(device)
 				]);
 			}),
 			...(!rows.length ? [E('tr', { class: 'tr' }, [
-				E('td', { class: 'td device-access-empty', colspan: this.batchActive ? 8 : 7 }, filtered ? '没有匹配的设备。' : '暂无设备。可手动添加 MAC 地址。')
+				E('td', { class: 'td device-access-empty', colspan: this.batchActive ? 9 : 8 }, filtered ? '没有匹配的设备。' : '暂无设备。可手动添加 MAC 地址。')
 			])] : [])
 		);
 		if (changedDevice)
@@ -1270,6 +1297,19 @@ return view.extend({
 		]);
 		this.updateConnectionChoices();
 		connectionSelect.disabled = this.working;
+		const sourceSelect = E('select', {
+			'aria-label': '记录来源',
+			class: 'cbi-input-select device-access-control',
+			change: event => {
+				this.sourceFilter = event.target.value;
+				this.drawTable();
+			}
+		}, [
+			E('option', { value: '' }, '全部'),
+			...Object.entries(sourceLabels).map(([value, label]) => E('option', { value }, label))
+		]);
+		sourceSelect.value = this.sourceFilter;
+		sourceSelect.disabled = this.working;
 		const networkSelect = this.networkSelect = E('select', {
 			id: 'device-access-network-filter',
 			'aria-label': '联网状态筛选',
@@ -1305,6 +1345,7 @@ return view.extend({
 			this.presenceFilter = presenceSelect.value = '';
 			this.connectionFilter = connectionSelect.value = '';
 			this.networkFilter = networkSelect.value = '';
+			this.sourceFilter = sourceSelect.value = '';
 			this.drawTable();
 		};
 		const addButton = this.addDeviceButton = E('button', {
@@ -1403,7 +1444,10 @@ return view.extend({
 			]),
 			E('section', { class: 'device-access-panel device-access-settings', 'aria-labelledby': 'device-access-settings' }, [
 				E('div', { class: 'device-access-settings-heading' }, [
-					E('h3', { id: 'device-access-settings' }, '全局设置'),
+					E('div', { class: 'device-access-settings-title' }, [
+						E('h3', { id: 'device-access-settings' }, '全局设置'),
+						E('span', { class: 'device-access-version' }, [`当前版本 ${state.installed_version || '未知'}`])
+					]),
 					E('div', { class: 'device-access-toolbar' }, [
 						settings, ...(!this.readonly && state.update_supported ? [update] : [])
 					])
@@ -1435,6 +1479,7 @@ return view.extend({
 						search,
 						E('label', { class: 'device-access-filter' }, ['在线状态', selectControl(presenceSelect)]),
 						E('label', { class: 'device-access-filter' }, ['连接方式', selectControl(connectionSelect)]),
+						E('label', { class: 'device-access-filter device-access-source-filter' }, ['记录来源', selectControl(sourceSelect)]),
 						E('label', { class: 'device-access-filter', for: networkSelect.id }, ['联网状态', selectControl(networkSelect)]),
 						E('label', { class: 'device-access-filter da-compact-sort', for: networkOrder.id },
 							['联网状态排序', selectControl(networkOrder)]),

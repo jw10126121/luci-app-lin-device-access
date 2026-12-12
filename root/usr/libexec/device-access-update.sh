@@ -16,6 +16,12 @@ update_version_valid() {
 	printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$'
 }
 
+detect_update_format() {
+	if command -v apk >/dev/null; then update_format=apk
+	elif command -v opkg >/dev/null; then update_format=ipk
+	else return 1; fi
+}
+
 read_installed_version() {
 	case "$update_format" in
 		apk)
@@ -23,7 +29,7 @@ read_installed_version() {
 				sed -n "s/^$update_package-//p"
 			;;
 		ipk)
-			opkg status "$update_package" |
+			opkg status "$update_package" 2>/dev/null |
 				awk '$1 == "Version:" { version = $2 }
 				     $1 == "Status:" && $NF == "installed" { print version; exit }'
 			;;
@@ -33,9 +39,7 @@ read_installed_version() {
 read_latest_release() {
 	local http tag_name keys key name digest asset_state asset_id prerelease draft order
 	command -v curl >/dev/null || fail '路由器缺少 curl，无法检查更新'
-	if command -v apk >/dev/null; then update_format=apk
-	elif command -v opkg >/dev/null; then update_format=ipk
-	else fail '未找到支持的包管理器'; fi
+	detect_update_format || fail '未找到支持的包管理器'
 
 	installed_version="$(read_installed_version)"
 	[ -n "$installed_version" ] || fail '无法读取设备审批的已安装版本'
