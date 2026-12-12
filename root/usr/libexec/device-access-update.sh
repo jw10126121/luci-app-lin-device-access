@@ -42,7 +42,7 @@ read_latest_release() {
 	detect_update_format || fail '未找到支持的包管理器'
 
 	installed_version="$(read_installed_version)"
-	[ -n "$installed_version" ] || fail '无法读取设备审批的已安装版本'
+	[ -n "$installed_version" ] || fail '无法读取联网控制的已安装版本'
 	latest_version='' update_available=0 update_note=''
 	http="$(github_request --connect-timeout 5 --max-time 12 --max-filesize 262144 \
 		-H 'Accept: application/vnd.github+json' \
@@ -166,25 +166,25 @@ run_update() {
 	if [ "$update_format" = apk ]; then download_update_file "$update_index" "$index_sha" "$index_id"; fi
 	check_clean device_access
 	# Keep an atomic recovery copy on the same file system as the config.
-	config_backup="$(mktemp /etc/config/.device-access-update.XXXXXX)" || fail '无法创建审批配置备份'
+	config_backup="$(mktemp /etc/config/.device-access-update.XXXXXX)" || fail '无法创建联网控制配置备份'
 	if ! cp -p "$config" "$config_backup"; then
 		rm -f "$config_backup"
-		fail '无法备份审批配置'
+		fail '无法备份联网控制配置'
 	fi
 	next_step '安装插件更新'
 	install_update >"$update_dir/install.log" 2>&1 || install_status=$?
 
-	next_step '恢复审批设置并核对已安装版本'
+	next_step '恢复联网控制设置并核对已安装版本'
 	if cmp -s "$config_backup" "$config"; then
 		rm -f "$config_backup"
 	elif ! mv -f "$config_backup" "$config"; then
-		fail "无法恢复审批配置，备份位于 $config_backup"
+		fail "无法恢复联网控制配置，备份位于 $config_backup"
 	fi
 	if [ "$install_status" -ne 0 ]; then
 		fail "安装未完成。$(tail -c 1500 "$update_dir/install.log")"
 	fi
 	[ "$(read_installed_version)" = "$requested_version" ] || fail '包管理器未报告预期版本'
-	log_event INFO "设备审批已更新至 $requested_version。"
+	log_event INFO "联网控制已更新至 $requested_version。"
 	json_init
 	json_add_boolean ok 1
 	json_add_string job "$job"
@@ -198,6 +198,6 @@ start_update() {
 	json_get_var requested_version version
 	update_version_valid "$requested_version" || fail '无效的更新版本'
 	flock -n 9 || fail '正在同步或更新，请稍后重试'
-	log_action='更新设备审批'
-	begin_job run_update '准备更新设备审批' '开始更新设备审批。'
+	log_action='更新联网控制'
+	begin_job run_update '准备更新联网控制' '开始更新联网控制。'
 }

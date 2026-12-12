@@ -8,7 +8,7 @@
 		"depends": {}
 	},
 	"admin/control/device_access": {
-		"title": "设备上网审批",
+		"title": "联网控制",
 		"order": 96,
 		"action": {
 			"type": "view",

@@ -1,13 +1,13 @@
 include $(TOPDIR)/rules.mk
 
-LUCI_TITLE:=Device Internet access approval
+LUCI_TITLE:=联网控制
 LUCI_URL:=https://github.com/jw10126121/luci-app-lin-device-access
 LUCI_DEPENDS:=+luci-base +rpcd-mod-luci +firewall4 +flock +jshn +curl +ca-bundle
 LUCI_PKGARCH:=all
 # The SDK's CSSTidy strips the device list's container queries.
 LUCI_MINIFY_CSS:=0
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=10
+PKG_RELEASE:=12
 PKG_LICENSE:=Apache-2.0 ISC
 PKG_LICENSE_FILES:=LICENSE NOTICE
 

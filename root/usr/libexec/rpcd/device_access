@@ -75,7 +75,7 @@ access_log() (
 )
 
 log_event() {
-	access_log "$@" >&2 || logger -t device_access '无法写入设备审批日志' >&2 || :
+	access_log "$@" >&2 || logger -t device_access '无法写入联网控制日志' >&2 || :
 }
 
 reply_logs() {
@@ -194,7 +194,7 @@ read_policy_lists() {
 			read_whitelist="$(get "$section.whitelist")" || read_whitelist=''
 			read_blacklist="$(get "$section.blacklist")" || read_blacklist=''
 			;;
-		*) fail '已保存的审批模式无效' ;;
+		*) fail '已保存的默认模式无效' ;;
 	esac
 	read_manual="$(get "$section.manual_macs")" || read_manual=''
 }
@@ -231,10 +231,10 @@ read_devices() {
 
 policy() {
 	local rule legacy_main_mode
-	enabled="$(get device_access.main.enabled)" || fail '无法读取设备审批配置'
-	revision="$(get device_access.main.revision)" || fail '无法读取设备审批版本'
-	case "$enabled" in 0|1) ;; *) fail '审批启用状态无效' ;; esac
-	unsigned_number "$revision" || fail '审批版本无效'
+	enabled="$(get device_access.main.enabled)" || fail '无法读取联网控制配置'
+	revision="$(get device_access.main.revision)" || fail '无法读取联网控制版本'
+	case "$enabled" in 0|1) ;; *) fail '联网控制启用状态无效' ;; esac
+	unsigned_number "$revision" || fail '配置版本无效'
 
 	read_policy_lists main
 	mode="$read_mode"
@@ -247,9 +247,9 @@ policy() {
 	draft_ops="$(get device_access.draft.operations)" || draft_ops=''
 	draft_enabled="$(get device_access.draft.enabled)" || draft_enabled=''
 	if [ -z "$draft_ops" ] && [ -n "$draft_enabled" ]; then
-		case "$draft_enabled" in 0|1) ;; *) fail '待应用的审批启用状态无效' ;; esac
+		case "$draft_enabled" in 0|1) ;; *) fail '待应用的联网控制启用状态无效' ;; esac
 		read_policy_lists draft
-		draft_ops="$(legacy_draft_operation)" || fail '无法读取旧版审批草稿'
+		draft_ops="$(legacy_draft_operation)" || fail '无法读取旧版联网控制草稿'
 	fi
 
 	legacy_firewall=0
@@ -306,7 +306,7 @@ legacy_draft_operation() (
 	reply_mac_array manual_macs "$read_manual"
 	json_add_string mode "$read_mode"
 	json_close_object
-	json_add_string title '应用先前保存的审批草稿'
+	json_add_string title '应用先前保存的联网控制草稿'
 	json_compact
 	json_dump
 )
@@ -352,7 +352,7 @@ reply_status() {
 	json_set_namespace DEVICE_ACCESS_OPERATION_ namespace
 	while IFS= read -r line; do
 		[ -n "$line" ] || continue
-		json_load "$line" && parse_operation || fail '无法读取已保存的审批操作'
+		json_load "$line" && parse_operation || fail '无法读取已保存的联网控制操作'
 	done <<EOF_DRAFT_PARSE
 $draft_ops
 EOF_DRAFT_PARSE
@@ -388,7 +388,7 @@ EOF_DRAFT_PARSE
 		while IFS= read -r line; do
 			[ -n "$line" ] || continue
 			json_set_namespace DEVICE_ACCESS_OPERATION_
-			json_load "$line" || fail '无法读取已保存的审批操作'
+			json_load "$line" || fail '无法读取已保存的联网控制操作'
 			copy_json '' "$namespace" object
 			json_cleanup
 			json_set_namespace "$namespace"
@@ -696,9 +696,9 @@ parse_list() {
 
 parse_revision() {
 	expected_revision=''
-	json_is_a revision string || fail '缺少审批版本'
+	json_is_a revision string || fail '缺少配置版本'
 	json_get_var expected_revision revision
-	unsigned_number "$expected_revision" || fail '审批版本无效'
+	unsigned_number "$expected_revision" || fail '配置版本无效'
 }
 
 original_key() {
@@ -761,20 +761,20 @@ reset_requested() {
 
 parse_operation() {
 	local fields field keys key detail mac
-	json_is_a title string && json_is_a details array && json_is_a patch object || fail '审批操作格式无效'
+	json_is_a title string && json_is_a details array && json_is_a patch object || fail '联网控制操作格式无效'
 	json_get_var operation_title title
-	[ -n "$operation_title" ] && validate_text "$operation_title" 1024 || fail '审批操作说明无效'
+	[ -n "$operation_title" ] && validate_text "$operation_title" 1024 || fail '联网控制操作说明无效'
 	json_select details
 	json_get_keys keys
 	for key in $keys; do
-		json_is_a "$key" string || fail '审批操作说明无效'
+		json_is_a "$key" string || fail '联网控制操作说明无效'
 		json_get_var detail "$key"
-		validate_text "$detail" 4096 || fail '审批操作说明无效'
+		validate_text "$detail" 4096 || fail '联网控制操作说明无效'
 	done
 	json_select ..
 	json_select patch
 	json_get_keys fields
-	[ -n "$fields" ] || fail '审批操作缺少配置变更'
+	[ -n "$fields" ] || fail '联网控制操作缺少配置变更'
 	for field in $fields; do
 		case "$field" in
 			enabled)
@@ -824,7 +824,7 @@ parse_operation() {
 				# Preserve the serialized prefix of old drafts, ignoring retired rules.
 				json_is_a schedules object || fail '旧版草稿格式无效'
 				;;
-			*) fail '审批操作包含未知配置' ;;
+			*) fail '联网控制操作包含未知配置' ;;
 		esac
 	done
 	json_select ..
@@ -887,22 +887,22 @@ serialize_operation() (
 
 parse_request() {
 	local LC_ALL=C request keys key line
-	request="$(cat)" || fail '无法读取审批请求'
-	[ "${#request}" -le 65536 ] || fail '审批变更过多，请分批保存并应用'
-	json_load "$request" || fail '无效的审批请求'
+	request="$(cat)" || fail '无法读取联网控制请求'
+	[ "${#request}" -le 65536 ] || fail '联网控制变更过多，请分批保存并应用'
+	json_load "$request" || fail '无效的联网控制请求'
 	parse_revision
-	[ "$expected_revision" = "$revision" ] || fail '审批配置已更新，请刷新页面后重试'
-	json_is_a operations array || fail '缺少审批操作，请刷新页面后重试'
+	[ "$expected_revision" = "$revision" ] || fail '联网控制配置已更新，请刷新页面后重试'
+	json_is_a operations array || fail '缺少联网控制操作，请刷新页面后重试'
 	reset_requested
 	request_ops=''
 	operation_count=0
 	json_select operations
 	json_get_keys keys
 	for key in $keys; do
-		json_is_a "$key" object || fail '审批操作格式无效'
+		json_is_a "$key" object || fail '联网控制操作格式无效'
 		json_select "$key"
 		parse_operation
-		line="$(serialize_operation)" || fail '无法读取审批操作'
+		line="$(serialize_operation)" || fail '无法读取联网控制操作'
 		request_ops="$request_ops${request_ops:+$record_newline}$line"
 		operation_count=$((operation_count + 1))
 		json_select ..
@@ -911,7 +911,7 @@ parse_request() {
 	if [ -n "$draft_ops" ]; then
 		case "$request_ops" in
 			"$draft_ops"|"$draft_ops$record_newline"*) ;;
-			*) fail '已保存的审批步骤已更新，请刷新页面后重试' ;;
+			*) fail '已保存的联网控制步骤已更新，请刷新页面后重试' ;;
 		esac
 	fi
 }
@@ -1078,7 +1078,7 @@ prepare_change() {
 	approval_touched=0
 	firewall_reloaded=0
 	nikki_restarted=0
-	trap 'abort_change "审批操作中断"' INT TERM
+	trap 'abort_change "联网控制操作中断"' INT TERM
 }
 
 commit_device_access() {
@@ -1100,8 +1100,8 @@ save_draft() {
 	delete_if_present device_access.draft &&
 	uci set device_access.draft=policy &&
 	uci set "device_access.draft.operations=$request_ops" &&
-	uci set "device_access.main.revision=$((revision + 1))" || abort_change '无法保存待应用的审批操作'
-	commit_device_access '审批草稿提交失败'
+	uci set "device_access.main.revision=$((revision + 1))" || abort_change '无法保存待应用的联网控制操作'
+	commit_device_access '联网控制草稿提交失败'
 	reply_applied_policy
 }
 
@@ -1110,18 +1110,18 @@ discard_draft() {
 	parse_revision
 	flock -n 9 || fail '正在同步配置，请稍后重试'
 	policy
-	[ "$expected_revision" = "$revision" ] || fail '审批配置已更新，请刷新页面后重试'
+	[ "$expected_revision" = "$revision" ] || fail '联网控制配置已更新，请刷新页面后重试'
 	if [ -n "$draft_ops" ]; then
 		packages=device_access
 		check_clean device_access
 		prepare_change
 		if ! uci delete device_access.draft ||
 		   ! uci set "device_access.main.revision=$((revision + 1))"; then
-			abort_change '无法撤销审批草稿'
+			abort_change '无法撤销联网控制草稿'
 		fi
-		commit_device_access '审批草稿撤销提交失败'
+		commit_device_access '联网控制草稿撤销提交失败'
 		trap - INT TERM
-		log_event INFO '审批草稿已撤销。'
+		log_event INFO '联网控制草稿已撤销。'
 		policy
 	fi
 	reply_status
@@ -1198,38 +1198,38 @@ apply() {
 	next_step '检查当前配置'
 	for config in $packages; do check_clean "$config"; done
 	if [ "$requested" = 1 ] && [ "$refresh" = 1 ]; then
-		sync_approval preflight >&2 || fail '审批规则校验失败，请检查 LAN 接口和 LuCI 监听配置'
+		sync_approval preflight >&2 || fail '联网控制规则校验失败，请检查 LAN 接口和 LuCI 监听配置'
 	fi
 
-	next_step '备份当前审批配置'
+	next_step '备份当前联网控制配置'
 	prepare_change
 	# Replay in the saved order into one snapshot so neither LuCI nor the
 	# firewall observes an intermediate configuration.
 	reset_requested
 	while IFS= read -r line; do
 		[ -n "$line" ] || continue
-		json_load "$line" && json_get_var operation_title title || abort_change '无法读取审批操作'
-		next_step "$operation_title" '处理设备审批修改'
+		json_load "$line" && json_get_var operation_title title || abort_change '无法读取联网控制操作'
+		next_step "$operation_title" '正在更新联网设置'
 		parse_operation
 	done <<EOF_APPLY_OPERATIONS
 $request_ops
 EOF_APPLY_OPERATIONS
 	json_cleanup
-	stage_snapshot || abort_change '无法保存审批配置'
-	delete_if_present device_access.main.mac || abort_change '无法迁移旧审批名单'
-	delete_if_present device_access.draft || abort_change '无法清除待应用的审批配置'
-	uci set device_access.main.backend=nft || abort_change '无法保存审批规则版本'
+	stage_snapshot || abort_change '无法保存联网控制配置'
+	delete_if_present device_access.main.mac || abort_change '无法迁移旧联网控制名单'
+	delete_if_present device_access.draft || abort_change '无法清除待应用的联网控制配置'
+	uci set device_access.main.backend=nft || abort_change '无法保存联网控制规则版本'
 
 	if [ "$firewall_changes" = 1 ]; then
 		stage_firewall || abort_change '无法迁移防火墙规则'
 	fi
 	if [ "$legacy_nikki" = 1 ]; then
-		stage_nikki_cleanup || abort_change '无法清理旧版 Nikki 审批规则'
+		stage_nikki_cleanup || abort_change '无法清理旧版 Nikki 联网控制规则'
 	fi
 	if [ "$reload" = 1 ]; then
 		fw4 check >&2 || abort_change '防火墙规则校验失败'
 	fi
-	commit_device_access '审批配置提交失败'
+	commit_device_access '联网控制配置提交失败'
 	if [ "$firewall_changes" = 1 ]; then
 		commits="$commits firewall"
 		uci commit firewall || abort_change '防火墙配置提交失败'
@@ -1243,31 +1243,31 @@ EOF_APPLY_OPERATIONS
 	# reload. Restore firewall state on rollback if either operation fails.
 	firewall_reloaded="$reload"
 	if [ "$refresh" = 1 ] && [ "$requested" = 1 ]; then
-		next_step '更新 nftables 审批规则'
+		next_step '更新 nftables 联网控制规则'
 		approval_touched=1
-		sync_approval update >&2 || abort_change '无法加载审批规则'
+		sync_approval update >&2 || abort_change '无法加载联网控制规则'
 	fi
 	if [ "$reload" = 1 ]; then
-		next_step '重载防火墙并检查审批规则'
+		next_step '重载防火墙并检查联网控制规则'
 		/etc/init.d/firewall reload 9>&- >&2 || abort_change '防火墙重载失败'
 		if [ "$requested" = 1 ]; then
-			sync_approval >&2 || abort_change '防火墙重载后未能同步审批规则'
+			sync_approval >&2 || abort_change '防火墙重载后未能同步联网控制规则'
 			nft list chain inet fw4 forward >/dev/null 2>&1 || abort_change '防火墙重载后未找到转发规则'
 		fi
 	fi
 	if [ "$legacy_nikki" = 1 ] && [ -x /etc/init.d/nikki ]; then
-		next_step '重启 Nikki 以移除旧版审批规则'
+		next_step '重启 Nikki 以移除旧版联网控制规则'
 		nikki_restarted=1
 		restart_nikki >&2 || abort_change 'Nikki 未能重启或加载代理规则'
 	fi
 
 	if [ "$refresh" = 1 ] && [ "$requested" = 0 ]; then
-		next_step "移除 nftables 审批规则"
+		next_step "移除 nftables 联网控制规则"
 		approval_touched=1
-		sync_approval >&2 || abort_change "无法移除审批规则"
+		sync_approval >&2 || abort_change "无法移除联网控制规则"
 	fi
 
-	next_step '完成审批配置'
+	next_step '完成联网控制配置'
 	reply_applied_policy
 }
 
@@ -1325,7 +1325,7 @@ case "$1" in
 			connections) reply_connections; exit ;;
 			logs) reply_logs; exit ;;
 		esac
-		exec 9>/var/lock/devices_wan_access.lock || fail '无法获取审批锁'
+		exec 9>/var/lock/devices_wan_access.lock || fail '无法获取联网控制锁'
 		case "$2" in
 			status)
 				if ! flock -sn 9; then busy; exit; fi
@@ -1333,19 +1333,19 @@ case "$1" in
 				reply_status
 				;;
 			save|apply)
-				if [ "$2" = save ]; then log_action='保存审批草稿'; else log_action='应用审批配置'; fi
+				if [ "$2" = save ]; then log_action='保存联网控制草稿'; else log_action='应用联网控制配置'; fi
 				flock -n 9 || fail '正在同步配置，请稍后重试'
 				policy
 				parse_request
 				if [ "$2" = save ]; then
-					[ "$operation_count" -gt 0 ] && [ "$request_ops" != "$draft_ops" ] || fail '没有新的审批修改可保存'
+					[ "$operation_count" -gt 0 ] && [ "$request_ops" != "$draft_ops" ] || fail '没有需要保存的联网设置变更'
 					save_draft
 				else
-					begin_job apply '准备应用配置' '开始应用审批配置。'
+					begin_job apply '准备应用配置' '开始应用联网控制配置。'
 				fi
 				;;
 			discard)
-				log_action='撤销审批草稿'
+				log_action='撤销联网控制草稿'
 				discard_draft
 				;;
 			clear_logs)
@@ -1389,7 +1389,7 @@ case "$1" in
 				fi
 				fail '同步结果已过期，请刷新页面查看当前配置'
 				;;
-			*) fail '未知的审批操作' ;;
+			*) fail '未知的联网控制操作' ;;
 		esac
 		;;
 	*) exit 1 ;;

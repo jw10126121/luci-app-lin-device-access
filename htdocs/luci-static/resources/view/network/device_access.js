@@ -207,7 +207,7 @@ function selectControl(select) {
 
 function checkReply(reply) {
 	if (!reply || !reply.ok)
-		throw new Error(reply?.error || '无法读取设备上网审批状态');
+		throw new Error(reply?.error || '无法读取联网控制状态');
 	return reply;
 }
 
@@ -406,7 +406,7 @@ return view.extend({
 		return E('div', { class: 'device-access' }, [
 			E('link', { rel: 'stylesheet', href: L.resource('device-access.css') }),
 			E('div', { class: 'device-access-heading' }, [
-				E('h2', { class: 'device-access-title' }, '设备上网审批'), this.pendingButton
+				E('h2', { class: 'device-access-title' }, '联网控制'), this.pendingButton
 			]),
 			this.content,
 			this.renderLogs()
@@ -592,7 +592,7 @@ return view.extend({
 		if (this.working || this.readonly)
 			return;
 		if (this.hasUnsavedEdits()) {
-			status.textContent = '请先处理尚未保存的审批编辑，再安装更新。';
+			status.textContent = '请先处理尚未保存的联网设置，再安装更新。';
 			return;
 		}
 		if (!window.confirm(`安装插件 ${version}？安装后需要重新加载页面。`))
@@ -755,7 +755,7 @@ return view.extend({
 		if (!draft)
 			return [];
 		return draft.operations ?? [{
-			title: '应用先前保存的审批草稿',
+			title: '应用先前保存的联网控制草稿',
 			details: [],
 			patch: Object.fromEntries(policyFields.filter(key => key in draft).map(key => [key, draft[key]]))
 		}];
@@ -956,8 +956,7 @@ return view.extend({
 		]);
 	},
 
-	networkCell({ network, rule }) {
-		const effective = network === 'default' ? (this.mode === 'deny' ? 'restricted' : 'allowed') : network;
+	networkCell({ effective, rule }) {
 		return E('td', { class: 'td device-access-access' }, E('div', { class: 'da-network-summary' }, [
 			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '联网状态'),
 			E('span', {
@@ -1013,6 +1012,13 @@ return view.extend({
 		}, '删除');
 	},
 
+	setSort(key, direction) {
+		this.sortKey = key;
+		this.sortDirection = direction;
+		for (const [field, select] of Object.entries(this.sortSelects))
+			select.value = field === key ? String(direction) : '';
+		this.drawTable();
+	},
 	sortHeader(key, title) {
 		const active = this.sortKey === key;
 		const ascending = this.sortDirection === 1;
@@ -1021,10 +1027,7 @@ return view.extend({
 			type: 'button',
 			class: 'device-access-sort',
 			click: () => {
-				this.sortDirection = active ? -this.sortDirection : 1;
-				this.sortKey = key;
-				this.networkOrderSelect.value = key === 'network' ? String(this.sortDirection) : '';
-				this.drawTable();
+				this.setSort(key, active ? -this.sortDirection : 1);
 				this.table.querySelector(`[data-sort-key="${key}"]`)?.focus();
 			},
 			'data-sort-key': key,
@@ -1049,6 +1052,7 @@ return view.extend({
 		const listed = configured.filter(mac => !this.records.removed[mac]);
 		const allDevices = deviceRows(this.devices, listed);
 		this.devicesByMac = new Map(allDevices.map(device => [device.mac, device]));
+		const defaultNetwork = this.mode === 'deny' ? 'restricted' : 'allowed';
 		const devices = allDevices.map(device => {
 			const connection = connections?.[device.mac] ?? 'unknown';
 			const ssid = ssids[device.mac];
@@ -1072,6 +1076,7 @@ return view.extend({
 				secondaryName: manualName ? device.bindingName : '',
 				detectedName: device.name,
 				presence, connection, ssid, rule, network,
+				effective: network === 'default' ? defaultNetwork : network,
 				ip: [...device.addresses].join('、'),
 				connectionLabel: (connection === 'wireless' ? ssid : connectionNames.get(connection)) || '未知'
 			};
@@ -1090,7 +1095,9 @@ return view.extend({
 			if (connectionNames.has(device.connection))
 				counts[device.connection]++;
 			counts[device.presence]++;
-			counts[device.network]++;
+			if (device.network === 'default')
+				counts.default++;
+			counts[device.effective]++;
 		}
 		for (const [key, count] of Object.entries(counts))
 			this.statValues[key].textContent = String(count);
@@ -1107,7 +1114,10 @@ return view.extend({
 		if (this.sortKey) {
 			const { sortKey, sortDirection } = this;
 			const networkOrder = { restricted: 0, default: 1, allowed: 2 };
+			const sourceOrder = Object.keys(sourceLabels);
 			rows.sort((a, b) => {
+				if (sortKey === 'source')
+					return sortDirection * (sourceOrder.indexOf(a.sources[0]) - sourceOrder.indexOf(b.sources[0]));
 				if (sortKey === 'network')
 					return sortDirection * (networkOrder[a.network] - networkOrder[b.network]) ||
 						tableCollator.compare(a.name, b.name);
@@ -1141,7 +1151,7 @@ return view.extend({
 					['presence', '在线状态'], ['name', '主机名'], ['mac', 'MAC 地址'],
 					['ip', 'IP 地址'], ['connectionLabel', '连接方式']
 				].map(([key, title]) => this.sortHeader(key, title)),
-				E('th', { class: 'th device-access-source', scope: 'col' }, '记录来源'),
+				this.sortHeader('source', '记录来源'),
 				this.sortHeader('network', '联网状态'),
 				E('th', { class: 'th device-access-operations', scope: 'col' }, '操作')
 			]),
@@ -1238,10 +1248,7 @@ return view.extend({
 			type: 'checkbox',
 			change: event => {
 				const enabled = event.target.checked;
-				this.recordOperation(enabled ? '启用审批' : '停用审批', () => { this.enabled = enabled; });
-				this.enabledBadge.dataset.tone = enabled ? 'online' : 'unknown';
-				this.enabledBadge.textContent = enabled ? '当前已启用' : '当前已停用';
-				this.drawTable();
+				this.recordOperation(enabled ? '启用联网控制' : '停用联网控制', () => { this.enabled = enabled; });
 			}
 		});
 		enabled.checked = this.enabled;
@@ -1324,22 +1331,21 @@ return view.extend({
 		]);
 		networkSelect.value = this.networkFilter;
 		networkSelect.disabled = this.working;
-		const networkOrder = this.networkOrderSelect = E('select', {
-			id: 'da-network-sort',
-			'aria-label': '联网状态排序',
-			class: 'cbi-input-select device-access-control',
-			change: event => {
-				this.sortKey = event.target.value ? 'network' : null;
-				this.sortDirection = Number(event.target.value) || 1;
-				this.drawTable();
-			}
-		}, [
-			E('option', { value: '' }, '默认排序'),
-			E('option', { value: '1' }, '禁网优先'),
-			E('option', { value: '-1' }, '联网优先')
-		]);
-		networkOrder.value = this.sortKey === 'network' ? String(this.sortDirection) : '';
-		networkOrder.disabled = this.working;
+		this.sortSelects = {};
+		const compactSort = (key, label, ascending, descending) => {
+			const select = this.sortSelects[key] = E('select', {
+				id: `da-${key}-sort`, 'aria-label': label,
+				class: 'cbi-input-select device-access-control',
+				change: ({ target }) => this.setSort(target.value ? key : null, Number(target.value) || 1)
+			}, [
+				E('option', { value: '' }, '默认排序'),
+				E('option', { value: '1' }, ascending),
+				E('option', { value: '-1' }, descending)
+			]);
+			select.value = this.sortKey === key ? String(this.sortDirection) : '';
+			select.disabled = this.working;
+			return E('label', { class: 'device-access-filter da-compact-sort', for: select.id }, [label, selectControl(select)]);
+		};
 		const clearFilters = this.clearDeviceFilters = () => {
 			this.search = search.value = '';
 			this.presenceFilter = presenceSelect.value = '';
@@ -1358,7 +1364,7 @@ return view.extend({
 			type: 'button',
 			class: 'btn cbi-button device-access-control',
 			click: () => this.refreshDevices()
-		}, [toolbarIcon('refresh-cw'), '刷新DHCP静态列表']);
+		}, [toolbarIcon('refresh-cw'), '刷新设备列表']);
 		refresh.disabled = this.working || this.refreshing;
 		const autoRefresh = E('input', {
 			type: 'checkbox', role: 'switch',
@@ -1400,7 +1406,7 @@ return view.extend({
 			['wired', '有线接入'],
 			['online', '在线'],
 			['offline', '离线'],
-			['default', networkLabels.default],
+			['default', '跟随'],
 			['allowed', networkLabels.allowed],
 			['restricted', networkLabels.restricted]
 		].map(([key, label]) => {
@@ -1455,8 +1461,8 @@ return view.extend({
 				E('div', { class: 'device-access-settings-fields' }, [
 					E('div', { class: 'device-access-toolbar' }, [
 						E('label', { class: 'device-access-checkbox', for: 'device-access-enabled' }, [enabled, '启用']),
-						this.enabledBadge = E('span', { class: 'device-access-pill', 'data-tone': this.enabled ? 'online' : 'unknown' },
-							this.enabled ? '当前已启用' : '当前已停用')
+						E('span', { class: 'device-access-pill', 'data-tone': state.enabled ? 'online' : 'unknown' },
+							state.enabled ? '当前已启用' : '当前已停用')
 					]),
 					E('div', { class: 'da-setting' }, [
 						E('label', { for: 'device-access-mode' }, '默认模式'),
@@ -1465,10 +1471,10 @@ return view.extend({
 				]),
 				progress
 			]),
-			...(!this.hasPermission ? [E('div', { class: 'device-access-warning' }, '当前账号没有修改审批配置的权限。')] : []),
-			...(!Array.isArray(state.lists?.default) ? [E('div', { class: 'device-access-warning' }, '请更新审批后端后再修改配置。')] : []),
+			...(!this.hasPermission ? [E('div', { class: 'device-access-warning' }, '当前账号没有修改联网控制配置的权限。')] : []),
+			...(!Array.isArray(state.lists?.default) ? [E('div', { class: 'device-access-warning' }, '请更新联网控制后端后再修改配置。')] : []),
 			...(state.migration ? [E('div', { class: 'device-access-warning' },
-				'点击「保存并应用」可更新审批规则。'
+				'点击「保存并应用」可更新联网控制规则。'
 				+ (state.legacy_nikki ? '迁移时会清理插件生成的旧版 Nikki 规则，服务可用时重启一次。' : ''))] : []),
 			this.leaseError, this.bindingError, this.connectionError,
 			deviceStats,
@@ -1481,8 +1487,8 @@ return view.extend({
 						E('label', { class: 'device-access-filter' }, ['连接方式', selectControl(connectionSelect)]),
 						E('label', { class: 'device-access-filter device-access-source-filter' }, ['记录来源', selectControl(sourceSelect)]),
 						E('label', { class: 'device-access-filter', for: networkSelect.id }, ['联网状态', selectControl(networkSelect)]),
-						E('label', { class: 'device-access-filter da-compact-sort', for: networkOrder.id },
-							['联网状态排序', selectControl(networkOrder)]),
+						compactSort('source', '记录来源排序', 'DHCP优先', '路由表优先'),
+						compactSort('network', '联网状态排序', '禁网优先', '联网优先'),
 						E('button', {
 							type: 'button', class: 'btn cbi-button device-access-control',
 							disabled: this.working ? '' : null, click: clearFilters
@@ -1597,11 +1603,11 @@ return view.extend({
 			return;
 		if (fromPending)
 			ui.hideModal();
-		this.setWorking(true, '正在撤销审批草稿');
+		this.setWorking(true, '正在撤销联网控制草稿');
 		try {
 			this.state = checkReply(await discardPolicy(this.state.revision));
 			this.resetEditor();
-			this.showApprovalNotice('审批草稿已撤销。');
+			this.showApprovalNotice('联网控制草稿已撤销。');
 		}
 		catch (error) {
 			ui.addNotification(null, E('p', [error.message]), 'danger');
@@ -1651,7 +1657,7 @@ return view.extend({
 				this.state = checkReply(await savePolicy(...args));
 			}
 			this.resetEditor();
-			const message = apply ? '审批配置已应用。' : '审批配置已保存。';
+			const message = apply ? '联网控制配置已应用。' : '联网控制配置已保存。';
 			this.showApprovalNotice(message);
 		}
 		catch (error) {
