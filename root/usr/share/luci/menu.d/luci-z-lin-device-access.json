@@ -1,0 +1,21 @@
+{
+	"admin/control": {
+		"title": "管控",
+		"order": 44,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {}
+	},
+	"admin/control/device_access": {
+		"title": "设备上网审批",
+		"order": 96,
+		"action": {
+			"type": "view",
+			"path": "network/device_access"
+		},
+		"depends": {
+			"acl": [ "luci-app-lin-device-access" ]
+		}
+	}
+}

@@ -1,0 +1,4 @@
+config policy 'main'
+	option enabled '0'
+	option mode 'allow'
+	option revision '0'

@@ -1,0 +1,1388 @@
+#!/bin/sh
+
+# rpcd expects a single JSON object on stdout.
+# shellcheck source=/dev/null
+. /usr/share/libubox/jshn.sh
+
+job_dir=/var/run/device-access
+event_dir=/etc/device-access
+event_log=$event_dir/events.log
+# Include old section names so the next rule update migrates them atomically.
+firewall_rules='device_access_allow_wan device_access_reject_wan device_access_guest_reject_wan shua_allow_wan shua_reject_wan shua_guest_reject_wan'
+nikki_rules='device_access_allow device_access_deny shua_allow shua_deny'
+approval_firewall=/usr/libexec/device-access-firewall
+mac_pattern='^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
+
+reply_error() {
+	json_init
+	json_add_boolean ok 0
+	json_add_string error "$*"
+	if [ -n "$job" ]; then json_add_string job "$job"; fi
+	json_dump
+}
+
+fail() {
+	if [ -n "$log_action" ]; then
+		log_event ERROR "${log_action}失败。$*"
+	fi
+	reply_error "$@"
+	exit 1
+}
+
+# Share one bounded history across LuCI sessions. Reclaim expired records on
+# access, and leave the file untouched when a refresh finds nothing to prune.
+access_log() (
+	umask 077
+	local now cutoff temp
+	if [ "$#" = 0 ] && [ ! -s "$event_log" ]; then exit 0; fi
+	mkdir -p "$event_dir" || exit 1
+	exec 8>/var/lock/device_access_log.lock || exit 1
+	flock -x 8 || exit 1
+	if [ "$1" = clear ]; then
+		rm -f "$event_log"
+		exit $?
+	fi
+	log_limits
+	now="$(date +%s)" || exit 1
+	cutoff=$((now - log_days * 86400))
+	mkdir -p "$job_dir" || exit 1
+	temp="$(mktemp "$job_dir/.events.XXXXXX")" || exit 1
+	trap 'rm -f "$temp"' EXIT
+	{
+		if [ -f "$event_log" ]; then cat "$event_log"; fi
+		if [ "$#" -gt 0 ]; then
+			printf '%s\t%s\t' "$now" "$1"
+			printf '%s' "$2" | LC_ALL=C tr '\000-\037\177' ' '
+			printf '\n'
+		fi
+	} | LC_ALL=C awk -v cutoff="$cutoff" -v max_bytes="$((log_kib * 1024))" '
+		$1 ~ /^[0-9]+$/ && $1 >= cutoff { lines[++n % 512] = $0 }
+		END {
+			start = n > 512 ? n - 512 + 1 : 1
+			for (i = n; i >= start; i--) {
+				bytes += length(lines[i % 512]) + 1
+				if (bytes > max_bytes) break
+			}
+			for (++i; i <= n; i++) print lines[i % 512]
+		}' > "$temp" || exit 1
+	if ! cmp -s "$temp" "$event_log"; then
+		local replacement
+		replacement="$(mktemp "$event_dir/.events.XXXXXX")" || exit 1
+		trap 'rm -f "$temp" "$replacement"' EXIT
+		cat "$temp" > "$replacement" && mv -f "$replacement" "$event_log" || exit 1
+	fi
+	if [ "$#" = 0 ]; then cat "$temp"; fi
+)
+
+log_event() {
+	access_log "$@" >&2 || logger -t device_access '无法写入设备审批日志' >&2 || :
+}
+
+reply_logs() {
+	local entries
+	if [ "$1" = clear ]; then
+		access_log clear || fail '无法清空日志'
+		entries=''
+	else
+		entries="$(access_log)" || fail '无法读取日志'
+	fi
+	json_init
+	json_add_boolean ok 1
+	json_add_string entries "$entries"
+	json_dump
+}
+
+get() {
+	uci -q get "$1"
+}
+
+in_range() {
+	case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+	[ "${#1}" -le 3 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+log_limits() {
+	log_days="$(get device_access.logs.days)"
+	log_kib="$(get device_access.logs.kib)"
+	in_range "$log_days" 1 30 || log_days=3
+	in_range "$log_kib" 16 48 || log_kib=32
+}
+
+add_log_settings() {
+	log_limits
+	json_add_object log_settings
+	json_add_int days "$log_days"
+	json_add_int kib "$log_kib"
+	json_close_object
+}
+
+add_refresh_settings() {
+	local connections_interval logs_interval
+	connections_interval="$(get device_access.refresh.connections_interval)"
+	logs_interval="$(get device_access.refresh.logs_interval)"
+	in_range "$connections_interval" 5 300 || connections_interval=30
+	in_range "$logs_interval" 5 300 || logs_interval=10
+	json_add_object refresh_settings
+	json_add_int connections "$connections_interval"
+	json_add_int logs "$logs_interval"
+	json_close_object
+}
+
+save_log_settings() {
+	local days kib connections_interval logs_interval change_refresh=0
+	json_load "$(cat)" || fail '无法读取日志设置'
+	json_get_vars days kib
+	if ! in_range "$days" 1 30 || ! in_range "$kib" 16 48; then
+		fail '日志保留范围为 1–30 天，大小范围为 16–48 KiB'
+	fi
+	# Older clients send only retention settings.
+	if json_get_type _ connections_interval || json_get_type _ logs_interval; then
+		json_get_vars connections_interval logs_interval
+		if ! in_range "$connections_interval" 5 300 || ! in_range "$logs_interval" 5 300; then
+			fail '连接状态和日志的刷新间隔均须为 5–300 秒'
+		fi
+		change_refresh=1
+	fi
+	flock -n 9 || fail '正在同步配置，请稍后重试'
+	log_action='保存刷新与日志设置'
+	packages=device_access
+	check_clean device_access
+	prepare_change
+	if ! uci set device_access.logs=log_settings ||
+	   ! uci set "device_access.logs.days=$days" ||
+	   ! uci set "device_access.logs.kib=$kib"; then
+		abort_change '无法保存日志设置'
+	fi
+	if [ "$change_refresh" = 1 ]; then
+		if ! uci set device_access.refresh=refresh_settings ||
+		   ! uci set "device_access.refresh.connections_interval=$connections_interval" ||
+		   ! uci set "device_access.refresh.logs_interval=$logs_interval"; then
+			abort_change '无法保存刷新间隔'
+		fi
+	fi
+	commit_device_access '无法提交刷新与日志设置'
+	if [ "$change_refresh" = 1 ]; then
+		log_event INFO "已更新刷新与日志设置。连接状态每 ${connections_interval} 秒刷新，日志每 ${logs_interval} 秒刷新。日志保留 ${days} 天，最多 ${kib} KiB。"
+	else
+		log_event INFO "已更新日志设置。保留 ${days} 天，最多 ${kib} KiB。"
+	fi
+	json_init
+	json_add_boolean ok 1
+	add_log_settings
+	if [ "$change_refresh" = 1 ]; then add_refresh_settings; fi
+	json_dump
+}
+
+read_policy_lists() {
+	local section="device_access.$1" old_mode fallback
+	old_mode="$(get "$section.mode")" || old_mode=whitelist
+	fallback="$(get "$section.mac")" || fallback=''
+	read_mode="$old_mode"
+	read_whitelist=''
+	read_blacklist=''
+	case "$old_mode" in
+		whitelist)
+			read_mode=deny
+			read_whitelist="$(get "$section.whitelist")" || read_whitelist="$fallback"
+			;;
+		blacklist)
+			read_mode=allow
+			read_blacklist="$(get "$section.blacklist")" || read_blacklist="$fallback"
+			;;
+		rules|allow|deny)
+			[ "$old_mode" != rules ] || read_mode=allow
+			read_whitelist="$(get "$section.whitelist")" || read_whitelist=''
+			read_blacklist="$(get "$section.blacklist")" || read_blacklist=''
+			;;
+		*) fail '已保存的审批模式无效' ;;
+	esac
+	read_manual="$(get "$section.manual_macs")" || read_manual=''
+}
+
+device_section() {
+	printf 'device_access.device_%s' "$(printf '%s' "$1" | tr -d ':')"
+}
+
+record_tab="$(printf '\t')"
+record_newline='
+'
+
+read_devices() {
+	local sections section mac hostname archive_name archive_ip
+	names=''
+	archives=''
+	devices=''
+	sections="$(uci -q show device_access | sed -n 's/^\(device_access\.device_[0-9a-f]*\)=device$/\1/p')"
+	for section in $sections; do
+		mac="$(get "$section.mac")" || continue
+		[ "$(device_section "$mac")" = "$section" ] && valid_mac "$mac" || continue
+		devices="${devices:+$devices }$mac"
+		hostname="$(get "$section.hostname")" || hostname=''
+		if [ -n "$hostname" ]; then
+			names="$names$mac$record_tab$hostname$record_newline"
+		fi
+		if [ "$(get "$section.removed")" = 1 ]; then
+			archive_name="$(get "$section.archived_name")" || archive_name=''
+			archive_ip="$(get "$section.archived_ip")" || archive_ip=''
+			archives="$archives$mac$record_tab$archive_name$record_tab$archive_ip$record_newline"
+		fi
+	done
+}
+
+policy() {
+	local rule legacy_main_mode
+	enabled="$(get device_access.main.enabled)" || fail '无法读取设备审批配置'
+	revision="$(get device_access.main.revision)" || fail '无法读取设备审批版本'
+	case "$enabled" in 0|1) ;; *) fail '审批启用状态无效' ;; esac
+	unsigned_number "$revision" || fail '审批版本无效'
+
+	read_policy_lists main
+	mode="$read_mode"
+	whitelist="$read_whitelist"
+	blacklist="$read_blacklist"
+	manual_macs="$read_manual"
+	default_macs="$(get device_access.main.default_macs)" || default_macs=''
+	legacy_main_mode="$(get device_access.main.mode)"
+	read_devices
+	draft_ops="$(get device_access.draft.operations)" || draft_ops=''
+	draft_enabled="$(get device_access.draft.enabled)" || draft_enabled=''
+	if [ -z "$draft_ops" ] && [ -n "$draft_enabled" ]; then
+		case "$draft_enabled" in 0|1) ;; *) fail '待应用的审批启用状态无效' ;; esac
+		read_policy_lists draft
+		draft_ops="$(legacy_draft_operation)" || fail '无法读取旧版审批草稿'
+	fi
+
+	legacy_firewall=0
+	legacy_nikki=0
+	for rule in $firewall_rules; do
+		if get "firewall.$rule" >/dev/null; then legacy_firewall=1; fi
+	done
+	for rule in $nikki_rules; do
+		if get "nikki.$rule" >/dev/null; then legacy_nikki=1; fi
+	done
+	migration=0
+	case "$legacy_main_mode" in allow|deny) ;; *) migration=1 ;; esac
+	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ] ||
+	   { [ "$enabled" = 1 ] &&
+	     { [ "$(get device_access.main.backend)" != nft ] || ! lan_rules_active ||
+	       nft list set inet device_access temporary >/dev/null 2>&1; }; }; then
+		migration=1
+	fi
+}
+
+lan_rules_active() {
+	nft list set inet device_access allowed >/dev/null 2>&1 &&
+	nft list set inet device_access blocked >/dev/null 2>&1 &&
+	nft list chain inet device_access lan_forward >/dev/null 2>&1
+}
+
+reply_mac_array() {
+	local mac
+	json_add_array "$1"
+	for mac in $2; do
+		json_add_string '' "$mac"
+	done
+	json_close_array
+}
+
+reply_lists() {
+	json_add_object lists
+	reply_mac_array whitelist "$1"
+	reply_mac_array blacklist "$2"
+	reply_mac_array default "$3"
+	json_close_object
+}
+
+legacy_draft_operation() (
+	json_init
+	json_add_array details
+	json_close_array
+	json_add_object patch
+	json_add_boolean enabled "$draft_enabled"
+	json_add_object lists
+	reply_mac_array blacklist "$read_blacklist"
+	reply_mac_array whitelist "$read_whitelist"
+	json_close_object
+	reply_mac_array manual_macs "$read_manual"
+	json_add_string mode "$read_mode"
+	json_close_object
+	json_add_string title '应用先前保存的审批草稿'
+	json_compact
+	json_dump
+)
+
+reply_records() {
+	local line mac rest
+	json_add_object records
+	json_add_object names
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		json_add_string "${line%%"$record_tab"*}" "${line#*"$record_tab"}"
+	done <<EOF_NAMES
+$1
+EOF_NAMES
+	json_close_object
+	json_add_object removed
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		mac="${line%%"$record_tab"*}"
+		rest="${line#*"$record_tab"}"
+		json_add_object "$mac"
+		json_add_string name "${rest%%"$record_tab"*}"
+		json_add_string ip "${rest#*"$record_tab"}"
+		json_close_object
+	done <<EOF_ARCHIVES
+$2
+EOF_ARCHIVES
+	json_close_object
+	json_close_object
+}
+
+reply_policy_fields() {
+	json_add_boolean enabled "$1"
+	json_add_string mode "$2"
+	reply_lists "$3" "$4" "$8"
+	reply_mac_array manual_macs "$5"
+	reply_records "$6" "$7"
+}
+
+reply_status() {
+	local line namespace
+	reset_requested
+	json_set_namespace DEVICE_ACCESS_OPERATION_ namespace
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		json_load "$line" && parse_operation || fail '无法读取已保存的审批操作'
+	done <<EOF_DRAFT_PARSE
+$draft_ops
+EOF_DRAFT_PARSE
+	json_cleanup
+	json_set_namespace "$namespace"
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string revision "$revision"
+	json_add_boolean supported 1
+	json_add_boolean rules_supported 1
+	json_add_boolean update_supported 1
+	json_add_boolean migration "$migration"
+	json_add_boolean legacy_firewall "$legacy_firewall"
+	json_add_boolean legacy_nikki "$legacy_nikki"
+	if [ -n "$job" ]; then json_add_string job "$job"; fi
+	add_log_settings
+	add_refresh_settings
+	reply_policy_fields "$enabled" "$mode" "$whitelist" "$blacklist" "$manual_macs" "$names" "$archives" "$default_macs"
+	if [ -n "$draft_ops" ]; then
+		json_add_object draft
+		reply_policy_fields "$requested" "$requested_mode" "$requested_whitelist" "$requested_blacklist" \
+			"$requested_manual_macs" "$requested_names" "$requested_archives" "$requested_default_macs"
+		json_add_array operations
+		while IFS= read -r line; do
+			[ -n "$line" ] || continue
+			json_set_namespace DEVICE_ACCESS_OPERATION_
+			json_load "$line" || fail '无法读取已保存的审批操作'
+			copy_json '' "$namespace" object
+			json_cleanup
+			json_set_namespace "$namespace"
+		done <<EOF_DRAFT_REPLY
+$draft_ops
+EOF_DRAFT_REPLY
+		json_close_array
+		json_close_object
+	fi
+	json_dump
+}
+
+is_ethernet_port() {
+	local link="/sys/class/net/$1" lower
+	[ ! -e "$link/phy80211" ] && [ ! -d "$link/wireless" ] || return 1
+	[ "$(cat "$link/type" 2>/dev/null)" = 1 ] || return 1
+	[ -e "$link/device" ] && return 0
+	# VLAN interfaces can be bridge ports on older, swconfig-based routers.
+	[ -f "/proc/net/vlan/$1" ] || return 1
+	for lower in "$link"/lower_*; do
+		[ -e "$lower" ] || continue
+		is_ethernet_port "${lower##*/lower_}" && return 0
+	done
+	return 1
+}
+
+wired_connections() {
+	local ports='' port fdb
+	if ! command -v bridge >/dev/null || ! fdb="$(bridge fdb show 2>/dev/null)"; then
+		wired_connections_sysfs
+		return
+	fi
+	for port in /sys/class/net/*; do
+		[ -d "$port/brport" ] || continue
+		is_ethernet_port "${port##*/}" || continue
+		ports="$ports ${port##*/}"
+	done
+	[ -n "$ports" ] || return 0
+	# Only recently learned bridge-master entries on physical Ethernet ports.
+	printf '%s\n' "$fdb" | awk -v ports="$ports" '
+		BEGIN {
+			n = split(ports, names)
+			for (i = 1; i <= n; i++) physical[names[i]] = 1
+		}
+		$2 == "dev" && ($3 in physical) {
+			master = 0
+			for (i = 4; i <= NF; i++) {
+				if ($i == "master") master = 1
+				if ($i ~ /^(permanent|static|self|stale)$/ || $i ~ /^state=/) next
+			}
+			if (master) print tolower($1), "wired"
+		}'
+}
+
+wired_connections_sysfs() {
+	local fdb br port port_no ports
+	command -v hexdump >/dev/null || return 0
+	for fdb in /sys/class/net/*/brforward; do
+		[ -r "$fdb" ] || continue
+		br="${fdb%/brforward}"
+		ports=''
+		for port in "$br"/brif/*; do
+			is_ethernet_port "${port##*/}" || continue
+			port_no="$(cat "$port/port_no" 2>/dev/null)" || continue
+			port_no="$(printf '%04x' "$port_no" 2>/dev/null)" || continue
+			ports="$ports $port_no"
+		done
+		[ -n "$ports" ] || continue
+		# Linux __fdb_entry has 16 bytes, with the bridge port split into
+		# low/high bytes. Skip local entries and zero-age rows, including static MACs.
+		hexdump -v -e '16/1 "%02x " "\n"' "$fdb" 2>/dev/null | awk -v ports="$ports" '
+			BEGIN {
+				n = split(ports, names)
+				for (i = 1; i <= n; i++) physical[names[i]] = 1
+			}
+			NF == 16 && $8 == "00" && $9 $10 $11 $12 != "00000000" && ($13 $7 in physical) {
+				printf "%s:%s:%s:%s:%s:%s wired\n", $1, $2, $3, $4, $5, $6
+			}'
+	done
+}
+
+is_client_device() {
+	local link="/sys/class/net/$1" lower
+	[ "$(cat "$link/type" 2>/dev/null)" = 1 ] || return 1
+	if [ -d "$link/bridge" ] || [ -e "$link/phy80211" ] || [ -d "$link/wireless" ]; then
+		return 0
+	fi
+	is_ethernet_port "$1" && return 0
+	# A LAN VLAN usually has the bridge itself as its lower device.
+	[ -f "/proc/net/vlan/$1" ] || return 1
+	for lower in "$link"/lower_*; do
+		[ -e "$lower" ] || continue
+		is_client_device "${lower##*/lower_}" && return 0
+	done
+	return 1
+}
+
+client_devices() {
+	local zones section networks device devices local_networks='' excluded_networks=''
+	local local_devices='' excluded_devices='' status keys key interface up l3_device
+	zones="$(uci show firewall 2>/dev/null)" || return 0
+	for section in $(printf '%s\n' "$zones" | sed -n 's/=zone$//p'); do
+		networks="$(get "$section.network")"
+		devices="$(get "$section.device")"
+		case "$(get "$section.name")" in
+			lan|guest)
+				local_networks="$local_networks $networks"
+				local_devices="$local_devices $devices"
+				;;
+			*)
+				excluded_networks="$excluded_networks $networks"
+				excluded_devices="$excluded_devices $devices"
+				;;
+		esac
+	done
+	status="$(ubus -t 1 call network.interface dump 2>/dev/null)" || return 0
+	json_init
+	json_load "$status" 2>/dev/null || return 0
+	json_select interface 2>/dev/null || return 0
+	json_get_keys keys
+	for key in $keys; do
+		json_select "$key" 2>/dev/null || continue
+		json_get_vars interface up l3_device
+		json_select ..
+		[ "$up" = 1 ] && [ -n "$interface" ] && [ -n "$l3_device" ] || continue
+		case " $excluded_networks " in
+			*" $interface "*) excluded_devices="$excluded_devices $l3_device"; continue ;;
+		esac
+		case " $local_networks " in
+			*" $interface "*) local_devices="$local_devices $l3_device" ;;
+		esac
+	done
+	for device in $local_devices; do
+		case " $excluded_devices " in
+			*" $device "*) continue ;;
+		esac
+		is_client_device "$device" && printf '%s\n' "$device"
+	done
+}
+
+reachable_neighbors() {
+	local devices neighbors
+	command -v ip >/dev/null || return 0
+	devices="$(client_devices | tr '\n' ' ')"
+	[ -n "$devices" ] || return 0
+	neighbors="$(ip -4 neigh show 2>/dev/null; ip -6 neigh show 2>/dev/null)"
+	printf '%s\n' "$neighbors" | awk -v devices="$devices" -v pattern="$mac_pattern" '
+		BEGIN {
+			n = split(devices, names, /[[:space:]]+/)
+			for (i = 1; i <= n; i++) local_dev[names[i]] = 1
+		}
+		$NF == "REACHABLE" {
+			mac = ""; dev = ""
+			for (i = 2; i < NF; i++) {
+				if ($i == "dev") dev = $(i+1)
+				if ($i == "lladdr") mac = tolower($(i+1))
+			}
+			if (dev in local_dev && mac ~ pattern && mac != "00:00:00:00:00:00") print mac, dev, $1
+		}' | sort -u
+}
+
+wireless_connections() {
+	local objects object status clients keys key mac associated ssid driver previous result_namespace conflicts=''
+	objects="$(ubus -t 1 list 'hostapd.*' 2>/dev/null)" || return 0
+	# Parse each ubus response without overwriting the output JSON state.
+	json_set_namespace DEVICE_ACCESS_PARSE_ result_namespace
+	for object in $objects; do
+		ssid=''
+		status="$(ubus -t 1 call "$object" get_status 2>/dev/null)" && {
+			json_init
+			json_load "$status" 2>/dev/null
+			json_get_vars ssid driver
+			[ "$driver" != wired ] || continue
+		}
+		clients="$(ubus -t 1 call "$object" get_clients 2>/dev/null)" || continue
+		json_init
+		json_load "$clients" 2>/dev/null || continue
+		json_is_a clients object || continue
+		json_select clients 2>/dev/null || continue
+		json_get_keys keys
+		for key in $keys; do
+			json_select "$key" 2>/dev/null || continue
+			json_get_var associated assoc
+			json_select ..
+			[ "$associated" = 1 ] || continue
+			# jshn replaces non-alphanumeric characters in JSON keys with underscores.
+			mac="$(printf '%s' "$key" | tr '_A-F' ':a-f')"
+			[ "$mac" != 00:00:00:00:00:00 ] || continue
+			printf '%s\n' "$mac" | grep -Eq "$mac_pattern" || continue
+			json_set_namespace "$result_namespace"
+			json_select connections
+			json_add_string "$mac" wireless
+			json_select ..
+			json_select online
+			json_add_boolean "$mac" 1
+			json_select ..
+			json_select ssids
+			if [ -n "$ssid" ]; then
+				# During a roam, conflicting SSIDs cannot establish a single network.
+				case " $conflicts " in
+					*" $mac "*) ;;
+					*)
+						json_get_var previous "$mac"
+						if [ -n "$previous" ] && [ "$previous" != "$ssid" ]; then
+							conflicts="$conflicts $mac"
+							json_add_string "$mac" ''
+						else
+							json_add_string "$mac" "$ssid"
+						fi
+						;;
+				esac
+			fi
+			json_select ..
+			json_set_namespace DEVICE_ACCESS_PARSE_
+		done
+	done
+	json_cleanup
+	json_set_namespace "$result_namespace"
+}
+
+reply_connections() {
+	local entries neighbors mac dev address
+	entries="$(wired_connections | awk -v pattern="$mac_pattern" '
+		$1 ~ pattern && $1 != "00:00:00:00:00:00" { print $1 }' | sort -u)"
+	neighbors="$(reachable_neighbors)"
+	json_init
+	json_add_boolean ok 1
+	json_add_object connections
+	for mac in $entries; do
+		json_add_string "$mac" wired
+	done
+	# On a directly routed Ethernet LAN, there need not be a bridge FDB.
+	while read -r mac dev; do
+		[ -n "$mac" ] && is_ethernet_port "$dev" && json_add_string "$mac" wired
+	done <<EOF
+$(printf '%s\n' "$neighbors" | awk 'NF { print $1, $2 }' | sort -u)
+EOF
+	json_close_object
+	json_add_object online
+	for mac in $(printf '%s\n' "$neighbors" | cut -d ' ' -f 1 | sort -u); do
+		json_add_boolean "$mac" 1
+	done
+	json_close_object
+	json_add_object addresses
+	while read -r address mac; do
+		[ -n "$address" ] && json_add_string "$address" "$mac"
+	done <<EOF
+$(printf '%s\n' "$neighbors" | awk 'NF {
+	if ($3 in mac && mac[$3] != $1) conflict[$3] = 1
+	mac[$3] = $1
+}
+END { for (ip in mac) if (!(ip in conflict)) print ip, mac[ip] }')
+EOF
+	json_close_object
+	json_add_object ssids
+	json_close_object
+	# A current wireless association can supersede the bridge's last-seen port.
+	wireless_connections
+	json_dump
+}
+
+valid_mac() {
+	case "$1" in
+		00:00:00:00:00:00|*[!0-9a-f:]*) return 1 ;;
+	esac
+	printf '%s\n' "$1" | grep -Eq "$mac_pattern"
+}
+
+unsigned_number() {
+	case "$1" in ''|0[0-9]*|*[!0-9]*) return 1 ;; esac
+	[ "${#1}" -le 10 ]
+}
+
+validate_text() {
+	local LC_ALL=C
+	case "$1" in *[[:cntrl:]]*) return 1 ;; esac
+	[ "${#1}" -le "$2" ]
+}
+
+archive_contains() {
+	case "$record_newline$1" in
+		*"$record_newline$2$record_tab"*) return 0 ;;
+	esac
+	return 1
+}
+
+parse_list() {
+	local keys key mac
+	json_is_a "$1" array || fail '缺少或无法读取 MAC 地址列表'
+	json_select "$1"
+	json_get_keys keys
+	parsed_macs=''
+	for key in $keys; do
+		json_is_a "$key" string || fail 'MAC 必须是字符串'
+		json_get_var mac "$key"
+		mac="$(printf '%s' "$mac" | tr 'A-F' 'a-f')"
+		valid_mac "$mac" || fail '名单中存在无效的 MAC 地址'
+		case " $parsed_macs " in
+			*" $mac "*) fail '名单中存在重复的 MAC 地址' ;;
+		esac
+		parsed_macs="${parsed_macs:+$parsed_macs }$mac"
+	done
+	json_select ..
+}
+
+parse_revision() {
+	expected_revision=''
+	json_is_a revision string || fail '缺少审批版本'
+	json_get_var expected_revision revision
+	unsigned_number "$expected_revision" || fail '审批版本无效'
+}
+
+original_key() {
+	local node stored_key
+	_json_get_var node JSON_CUR
+	_json_get_var stored_key "N_${node}_$1"
+	original="${stored_key:-$1}"
+	# Some libubox versions sanitize keys in the parser before the shell
+	# library can retain the original spelling. MAC keys remain reversible.
+	case "$original" in
+		??_??_??_??_??_??) original="$(printf '%s' "$original" | tr '_' ':')" ;;
+	esac
+}
+
+parse_records() {
+	local keys key original mac hostname archive_name archive_ip
+	json_is_a names object && json_is_a removed object || fail '设备记录格式无效'
+	requested_names=''
+	requested_archives=''
+	json_select names
+	json_get_keys keys
+	for key in $keys; do
+		original_key "$key"
+		mac="$original"
+		valid_mac "$mac" && json_is_a "$key" string || fail '设备主机名记录无效'
+		json_get_var hostname "$key"
+		[ -n "$hostname" ] && validate_text "$hostname" 512 || fail '设备主机名无效'
+		archive_contains "$requested_names" "$mac" && fail '设备主机名记录重复'
+		requested_names="$requested_names$mac$record_tab$hostname$record_newline"
+	done
+	json_select ..
+	json_select removed
+	json_get_keys keys
+	for key in $keys; do
+		original_key "$key"
+		mac="$original"
+		valid_mac "$mac" && json_is_a "$key" object || fail '已删除设备记录无效'
+		json_select "$key"
+		json_is_a name string && json_is_a ip string || fail '缺少已删除设备的主机名或 IP'
+		json_get_var archive_name name
+		json_get_var archive_ip ip
+		validate_text "$archive_name" 512 && validate_text "$archive_ip" 4096 || fail '已删除设备的主机名或 IP 无效'
+		archive_contains "$requested_archives" "$mac" && fail '已删除设备记录重复'
+		requested_archives="$requested_archives$mac$record_tab$archive_name$record_tab$archive_ip$record_newline"
+		json_select ..
+	done
+	json_select ..
+}
+
+reset_requested() {
+	requested="$enabled"
+	requested_mode="$mode"
+	requested_whitelist="$whitelist"
+	requested_blacklist="$blacklist"
+	requested_manual_macs="$manual_macs"
+	requested_names="$names"
+	requested_archives="$archives"
+	requested_default_macs="$default_macs"
+}
+
+parse_operation() {
+	local fields field keys key detail mac
+	json_is_a title string && json_is_a details array && json_is_a patch object || fail '审批操作格式无效'
+	json_get_var operation_title title
+	[ -n "$operation_title" ] && validate_text "$operation_title" 1024 || fail '审批操作说明无效'
+	json_select details
+	json_get_keys keys
+	for key in $keys; do
+		json_is_a "$key" string || fail '审批操作说明无效'
+		json_get_var detail "$key"
+		validate_text "$detail" 4096 || fail '审批操作说明无效'
+	done
+	json_select ..
+	json_select patch
+	json_get_keys fields
+	[ -n "$fields" ] || fail '审批操作缺少配置变更'
+	for field in $fields; do
+		case "$field" in
+			enabled)
+				json_is_a enabled boolean || fail '启用状态无效'
+				json_get_var requested enabled
+				;;
+			mode)
+				json_is_a mode string || fail '默认策略无效'
+				json_get_var requested_mode mode
+				case "$requested_mode" in allow|deny) ;; *) fail '默认策略无效' ;; esac
+				;;
+			lists)
+				json_is_a lists object || fail '设备名单格式无效'
+				json_select lists
+				parse_list whitelist
+				requested_whitelist="$parsed_macs"
+				parse_list blacklist
+				requested_blacklist="$parsed_macs"
+				# Older drafts only have the two explicit policy lists.
+				if json_get_type _ default; then
+					parse_list default
+					requested_default_macs="$parsed_macs"
+					for mac in $requested_default_macs; do
+						case " $requested_whitelist $requested_blacklist " in
+							*" $mac "*) fail '同一设备只能选择一种联网设置' ;;
+						esac
+					done
+					for mac in $requested_whitelist; do
+						case " $requested_blacklist " in
+							*" $mac "*) fail '同一设备只能选择一种联网设置' ;;
+						esac
+					done
+				fi
+				json_select ..
+				;;
+			manual_macs)
+				parse_list manual_macs
+				requested_manual_macs="$parsed_macs"
+				;;
+			records)
+				json_is_a records object || fail '设备记录格式无效'
+				json_select records
+				parse_records
+				json_select ..
+				;;
+			schedules)
+				# Preserve the serialized prefix of old drafts, ignoring retired rules.
+				json_is_a schedules object || fail '旧版草稿格式无效'
+				;;
+			*) fail '审批操作包含未知配置' ;;
+		esac
+	done
+	json_select ..
+}
+
+# jshn stores each JSON tree in its own namespace. Copy an operation
+# without changing the caller's parse position or overwriting its response.
+copy_json() {
+	local destination="$2" type="$3" name="$1" source keys key original value child_type
+	json_set_namespace "$destination" source
+	case "$type" in
+		object) json_add_object "$name" ;;
+		array) json_add_array "$name" ;;
+	esac
+	json_set_namespace "$source"
+	json_get_keys keys
+	if [ "$type" = object ] && [ -n "$keys" ]; then
+		# jshn's keys are a space-separated list of shell identifiers.
+		# shellcheck disable=SC2086
+		keys="$(printf '%s\n' $keys | LC_ALL=C sort -u)"
+	fi
+	for key in $keys; do
+		original_key "$key"
+		json_get_type child_type "$key"
+		case "$child_type" in
+			object|array)
+				json_select "$key"
+				copy_json "$original" "$destination" "$child_type"
+				json_select ..
+				;;
+			string|int|boolean|null|double)
+				json_get_var value "$key"
+				json_set_namespace "$destination"
+				"json_add_$child_type" "$original" "$value"
+				json_set_namespace "$source"
+				;;
+		esac
+	done
+	json_set_namespace "$destination"
+	"json_close_$type"
+	json_set_namespace "$source"
+}
+
+serialize_operation() (
+	local source="$JSON_PREFIX" serialized
+	json_set_namespace DEVICE_ACCESS_COPY_
+	json_init
+	json_set_namespace "$source"
+	copy_json operation DEVICE_ACCESS_COPY_ object
+	# The wrapper only holds the one operation object.
+	json_set_namespace DEVICE_ACCESS_COPY_
+	json_compact
+	serialized="$(json_dump)" || return 1
+	serialized="${serialized#*:}"
+	serialized="${serialized%?}"
+	# libubox versions differ in whether they place spaces inside the wrapper.
+	serialized="${serialized#"${serialized%%[![:space:]]*}"}"
+	printf '%s\n' "${serialized%"${serialized##*[![:space:]]}"}"
+)
+
+parse_request() {
+	local LC_ALL=C request keys key line
+	request="$(cat)" || fail '无法读取审批请求'
+	[ "${#request}" -le 65536 ] || fail '审批变更过多，请分批保存并应用'
+	json_load "$request" || fail '无效的审批请求'
+	parse_revision
+	[ "$expected_revision" = "$revision" ] || fail '审批配置已更新，请刷新页面后重试'
+	json_is_a operations array || fail '缺少审批操作，请刷新页面后重试'
+	reset_requested
+	request_ops=''
+	operation_count=0
+	json_select operations
+	json_get_keys keys
+	for key in $keys; do
+		json_is_a "$key" object || fail '审批操作格式无效'
+		json_select "$key"
+		parse_operation
+		line="$(serialize_operation)" || fail '无法读取审批操作'
+		request_ops="$request_ops${request_ops:+$record_newline}$line"
+		operation_count=$((operation_count + 1))
+		json_select ..
+	done
+	json_cleanup
+	if [ -n "$draft_ops" ]; then
+		case "$request_ops" in
+			"$draft_ops"|"$draft_ops$record_newline"*) ;;
+			*) fail '已保存的审批步骤已更新，请刷新页面后重试' ;;
+		esac
+	fi
+}
+
+check_clean() {
+	local changes
+	changes="$(uci changes "$1")" || fail "无法检查 $1 配置"
+	[ -z "$changes" ] || fail "$1 有未提交的配置，请先在 LuCI 应用或撤销这些更改"
+}
+
+delete_if_present() {
+	if get "$1" >/dev/null; then uci delete "$1"; fi
+}
+
+stage_firewall() {
+	local rule
+	for rule in $firewall_rules; do
+		delete_if_present "firewall.$rule" || return 1
+	done
+	if [ "$requested" = 1 ]; then
+		uci set firewall.device_access_nft=include &&
+		uci set firewall.device_access_nft.type=script &&
+		uci set "firewall.device_access_nft.path=$approval_firewall" &&
+		uci set firewall.device_access_nft.fw4_compatible=1
+	else
+		delete_if_present firewall.device_access_nft
+	fi
+}
+
+stage_nikki_cleanup() {
+	local rule
+	for rule in $nikki_rules; do
+		delete_if_present "nikki.$rule" || return 1
+	done
+}
+
+record_body() {
+	local line
+	while IFS= read -r line; do
+		case "$line" in
+			"$2$record_tab"*) printf '%s\n' "${line#*"$record_tab"}" ;;
+		esac
+	done <<EOF_RECORD_BODY
+$1
+EOF_RECORD_BODY
+}
+
+stage_devices() {
+	local mac section old_name new_name old_archive new_archive targets
+	targets="$(printf '%s' "$names$archives$requested_names$requested_archives" |
+		cut -f 1 | sort -u)"
+	for mac in $targets; do
+		old_name="$(record_body "$names" "$mac")"
+		new_name="$(record_body "$requested_names" "$mac")"
+		old_archive="$(record_body "$archives" "$mac")"
+		new_archive="$(record_body "$requested_archives" "$mac")"
+		[ "$old_name" != "$new_name" ] || [ "$old_archive" != "$new_archive" ] || continue
+
+		section="$(device_section "$mac")"
+		if [ -z "$new_name$new_archive" ]; then
+			delete_if_present "$section" || return 1
+			continue
+		fi
+		case " $devices " in
+			*" $mac "*) ;;
+			*)
+				uci set "$section=device" && uci set "$section.mac=$mac" || return 1
+				;;
+		esac
+		if [ "$old_name" != "$new_name" ]; then
+			if [ -n "$new_name" ]; then
+				uci set "$section.hostname=$new_name" || return 1
+			else
+				delete_if_present "$section.hostname" || return 1
+			fi
+		fi
+		if [ "$old_archive" != "$new_archive" ]; then
+			if [ -n "$new_archive" ]; then
+				uci set "$section.removed=1" &&
+				uci set "$section.archived_name=${new_archive%%"$record_tab"*}" &&
+				uci set "$section.archived_ip=${new_archive#*"$record_tab"}" || return 1
+			else
+				delete_if_present "$section.removed" &&
+				delete_if_present "$section.archived_name" &&
+				delete_if_present "$section.archived_ip" || return 1
+			fi
+		fi
+	done
+}
+
+stage_list() {
+	local mac
+	delete_if_present "$1" || return 1
+	for mac in $2; do
+		uci add_list "$1=$mac" || return 1
+	done
+}
+
+stage_snapshot() {
+	local section=device_access.main
+	stage_list "$section.whitelist" "$requested_whitelist" &&
+	stage_list "$section.blacklist" "$requested_blacklist" &&
+	stage_list "$section.default_macs" "$requested_default_macs" &&
+	stage_list "$section.manual_macs" "$requested_manual_macs" &&
+	stage_devices &&
+	uci set "$section.enabled=$requested" &&
+	uci set "$section.mode=$requested_mode" &&
+	uci set "$section.revision=$((revision + 1))"
+}
+
+cleanup() {
+	local config
+	for config in $packages; do
+		if [ -e "$backup/$config" ]; then rm -f "$backup/$config"; fi
+	done
+	rmdir "$backup"
+}
+
+rollback() {
+	local config broken=0
+	for config in $packages; do
+		uci -q revert "$config" || broken=1
+	done
+	for config in $commits; do
+		# Backups are on the same filesystem as the UCI files.
+		mv -f "$backup/$config" "/etc/config/$config" || broken=1
+	done
+	if [ "$approval_touched" = 1 ]; then
+		sync_approval || broken=1
+	fi
+	if [ "$firewall_reloaded" = 1 ]; then
+		/etc/init.d/firewall reload 9>&- || broken=1
+	fi
+	if [ "$nikki_restarted" = 1 ]; then
+		restart_nikki || broken=1
+	fi
+	return "$broken"
+}
+
+abort_change() {
+	local reason="$1"
+	trap '' INT TERM
+	if [ -n "$job" ]; then
+		write_progress '发生错误，正在回退配置'
+		log_event ERROR '发生错误，正在回退配置。'
+	fi
+	if rollback >&2; then
+		fail "${reason}。已回退本次修改"
+	fi
+	# Keep the backups that could not be restored for manual recovery.
+	trap - EXIT
+	fail "${reason}。自动回退未完成，请检查路由器，剩余备份位于 $backup"
+}
+
+prepare_change() {
+	local config
+	backup="$(mktemp -d /etc/config/.device-access.XXXXXX)" || fail '无法创建配置备份'
+	trap cleanup EXIT
+	for config in $packages; do
+		cp -p "/etc/config/$config" "$backup/$config" || fail "无法备份 $config 配置"
+	done
+
+	commits=''
+	approval_touched=0
+	firewall_reloaded=0
+	nikki_restarted=0
+	trap 'abort_change "审批操作中断"' INT TERM
+}
+
+commit_device_access() {
+	commits="$commits device_access"
+	uci commit device_access || abort_change "$1"
+}
+
+reply_applied_policy() {
+	trap - INT TERM
+	log_event INFO "${log_action}成功。"
+	policy
+	reply_status
+}
+
+save_draft() {
+	packages=device_access
+	check_clean device_access
+	prepare_change
+	delete_if_present device_access.draft &&
+	uci set device_access.draft=policy &&
+	uci set "device_access.draft.operations=$request_ops" &&
+	uci set "device_access.main.revision=$((revision + 1))" || abort_change '无法保存待应用的审批操作'
+	commit_device_access '审批草稿提交失败'
+	reply_applied_policy
+}
+
+discard_draft() {
+	json_load "$(cat)" || fail '无效的撤销请求'
+	parse_revision
+	flock -n 9 || fail '正在同步配置，请稍后重试'
+	policy
+	[ "$expected_revision" = "$revision" ] || fail '审批配置已更新，请刷新页面后重试'
+	if [ -n "$draft_ops" ]; then
+		packages=device_access
+		check_clean device_access
+		prepare_change
+		if ! uci delete device_access.draft ||
+		   ! uci set "device_access.main.revision=$((revision + 1))"; then
+			abort_change '无法撤销审批草稿'
+		fi
+		commit_device_access '审批草稿撤销提交失败'
+		trap - INT TERM
+		log_event INFO '审批草稿已撤销。'
+		policy
+	fi
+	reply_status
+}
+
+uci_true() {
+	case "$(get "$1")" in
+		1|on|true|yes|enabled) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+restart_nikki() {
+	/etc/init.d/nikki restart 9>&- || return 1
+	if uci_true nikki.config.enabled; then
+		/etc/init.d/nikki running 9>&- || return 1
+		if ! uci_true nikki.config.core_only && uci_true nikki.proxy.enabled; then
+			nft list table inet nikki >/dev/null || return 1
+		fi
+	fi
+}
+
+sync_approval() (
+	# Serialize direct edits with a firewall reload. The fw4 include already
+	# runs under this lock and invokes the helper without taking it again.
+	exec 8>/var/run/fw4.lock || exit 1
+	flock -x 8 || exit 1
+	"$approval_firewall" "$@" 8>&- 9>&-
+)
+
+changed_archives() {
+	local mac targets
+	targets="$(printf '%s' "$archives$requested_archives" | cut -f 1 | sort -u)"
+	for mac in $targets; do
+		if archive_contains "$archives" "$mac"; then
+			archive_contains "$requested_archives" "$mac" || printf '%s\n' "$mac"
+		elif archive_contains "$requested_archives" "$mac"; then
+			printf '%s\n' "$mac"
+		fi
+	done
+}
+
+apply() {
+	local config firewall_changes=0 reload=0 refresh=0 archive_changes current_backend include_path line
+	current_backend="$(get device_access.main.backend)"
+	include_path="$(get firewall.device_access_nft.path)"
+	packages=device_access
+	if [ "$legacy_firewall" = 1 ] ||
+	   { [ "$requested" = 1 ] && [ "$include_path" != "$approval_firewall" ]; } ||
+	   { [ "$requested" = 0 ] && [ -n "$include_path" ]; }; then
+		firewall_changes=1
+		reload=1
+		packages="$packages firewall"
+	fi
+	if [ "$legacy_nikki" = 1 ]; then packages="$packages nikki"; fi
+
+	archive_changes="$(changed_archives | tr '\n' ' ')"
+	if [ "$requested" != "$enabled" ] ||
+	   { [ "$requested" = 1 ] && [ "$current_backend" != nft ]; }; then
+		refresh=1
+		if [ "$requested" = 1 ] || [ "$current_backend" = nft ]; then reload=1; fi
+	elif [ "$requested" = 1 ] &&
+	     { [ "$requested_mode" != "$mode" ] || [ "$requested_whitelist" != "$whitelist" ] ||
+	       [ "$requested_blacklist" != "$blacklist" ] ||
+	       [ -n "$archive_changes" ] || [ "$migration" = 1 ]; }; then
+		refresh=1
+	fi
+	if [ "$requested" = 1 ] && ! nft list chain inet fw4 forward >/dev/null 2>&1; then reload=1; fi
+	if [ "$reload" = 1 ]; then refresh=1; fi
+
+	step=0
+	total_steps=$((3 + operation_count + reload + refresh))
+	if [ "$legacy_nikki" = 1 ] && [ -x /etc/init.d/nikki ]; then total_steps=$((total_steps + 1)); fi
+	next_step '检查当前配置'
+	for config in $packages; do check_clean "$config"; done
+	if [ "$requested" = 1 ] && [ "$refresh" = 1 ]; then
+		sync_approval preflight >&2 || fail '审批规则校验失败，请检查 LAN 接口和 LuCI 监听配置'
+	fi
+
+	next_step '备份当前审批配置'
+	prepare_change
+	# Replay in the saved order into one snapshot so neither LuCI nor the
+	# firewall observes an intermediate configuration.
+	reset_requested
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		json_load "$line" && json_get_var operation_title title || abort_change '无法读取审批操作'
+		next_step "$operation_title" '处理设备审批修改'
+		parse_operation
+	done <<EOF_APPLY_OPERATIONS
+$request_ops
+EOF_APPLY_OPERATIONS
+	json_cleanup
+	stage_snapshot || abort_change '无法保存审批配置'
+	delete_if_present device_access.main.mac || abort_change '无法迁移旧审批名单'
+	delete_if_present device_access.draft || abort_change '无法清除待应用的审批配置'
+	uci set device_access.main.backend=nft || abort_change '无法保存审批规则版本'
+
+	if [ "$firewall_changes" = 1 ]; then
+		stage_firewall || abort_change '无法迁移防火墙规则'
+	fi
+	if [ "$legacy_nikki" = 1 ]; then
+		stage_nikki_cleanup || abort_change '无法清理旧版 Nikki 审批规则'
+	fi
+	if [ "$reload" = 1 ]; then
+		fw4 check >&2 || abort_change '防火墙规则校验失败'
+	fi
+	commit_device_access '审批配置提交失败'
+	if [ "$firewall_changes" = 1 ]; then
+		commits="$commits firewall"
+		uci commit firewall || abort_change '防火墙配置提交失败'
+	fi
+	if [ "$legacy_nikki" = 1 ]; then
+		commits="$commits nikki"
+		uci commit nikki || abort_change 'Nikki 旧规则清理失败'
+	fi
+
+	# Installing the approval table may remove fw4's flowtable even before
+	# reload. Restore firewall state on rollback if either operation fails.
+	firewall_reloaded="$reload"
+	if [ "$refresh" = 1 ] && [ "$requested" = 1 ]; then
+		next_step '更新 nftables 审批规则'
+		approval_touched=1
+		sync_approval update >&2 || abort_change '无法加载审批规则'
+	fi
+	if [ "$reload" = 1 ]; then
+		next_step '重载防火墙并检查审批规则'
+		/etc/init.d/firewall reload 9>&- >&2 || abort_change '防火墙重载失败'
+		if [ "$requested" = 1 ]; then
+			sync_approval >&2 || abort_change '防火墙重载后未能同步审批规则'
+			nft list chain inet fw4 forward >/dev/null 2>&1 || abort_change '防火墙重载后未找到转发规则'
+		fi
+	fi
+	if [ "$legacy_nikki" = 1 ] && [ -x /etc/init.d/nikki ]; then
+		next_step '重启 Nikki 以移除旧版审批规则'
+		nikki_restarted=1
+		restart_nikki >&2 || abort_change 'Nikki 未能重启或加载代理规则'
+	fi
+
+	if [ "$refresh" = 1 ] && [ "$requested" = 0 ]; then
+		next_step "移除 nftables 审批规则"
+		approval_touched=1
+		sync_approval >&2 || abort_change "无法移除审批规则"
+	fi
+
+	next_step '完成审批配置'
+	reply_applied_policy
+}
+
+next_step() {
+	step=$((step + 1))
+	write_progress "$1" "$step" "$total_steps"
+	log_event INFO "第 ${step}/${total_steps} 步 · ${2:-$1}"
+}
+
+write_progress() (
+	json_init
+	json_add_boolean ok 1
+	json_add_boolean busy 1
+	json_add_string job "$job"
+	json_add_string stage "$1"
+	if [ "$#" -gt 1 ]; then
+		json_add_int step "$2"
+		json_add_int total "$3"
+	fi
+	json_dump >"$job_dir/progress.tmp" && mv -f "$job_dir/progress.tmp" "$job_dir/progress" || :
+)
+
+begin_job() {
+	local worker="$1" initial_stage="$2" announcement="$3"
+	umask 077
+	mkdir -p "$job_dir" || fail '无法创建同步状态目录'
+	job="$(mktemp "$job_dir/job.XXXXXX")" || fail '无法创建同步任务'
+	job="${job##*/}"
+	write_progress "$initial_stage"
+	log_event INFO "$announcement"
+	# The worker keeps fd 9 so rpcd timeouts and page reloads cannot interrupt it.
+	(
+		("$worker") >"$job_dir/$job"
+		mv -f "$job_dir/$job" "$job_dir/result"
+	) </dev/null >"$job_dir/log" 2>&1 &
+	json_init
+	json_add_boolean ok 1
+	json_add_string job "$job"
+	json_dump
+}
+
+busy() {
+	json_init
+	json_add_boolean ok 1
+	json_add_boolean busy 1
+	json_dump
+}
+
+case "$1" in
+	list)
+		printf '%s\n' '{"status":{},"connections":{},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":""},"save":{"revision":"","operations":[]},"apply":{"revision":"","operations":[]},"discard":{"revision":""},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
+		;;
+	call)
+		case "$2" in
+			connections) reply_connections; exit ;;
+			logs) reply_logs; exit ;;
+		esac
+		exec 9>/var/lock/devices_wan_access.lock || fail '无法获取审批锁'
+		case "$2" in
+			status)
+				if ! flock -sn 9; then busy; exit; fi
+				policy
+				reply_status
+				;;
+			save|apply)
+				if [ "$2" = save ]; then log_action='保存审批草稿'; else log_action='应用审批配置'; fi
+				flock -n 9 || fail '正在同步配置，请稍后重试'
+				policy
+				parse_request
+				if [ "$2" = save ]; then
+					[ "$operation_count" -gt 0 ] && [ "$request_ops" != "$draft_ops" ] || fail '没有新的审批修改可保存'
+					save_draft
+				else
+					begin_job apply '准备应用配置' '开始应用审批配置。'
+				fi
+				;;
+			discard)
+				log_action='撤销审批草稿'
+				discard_draft
+				;;
+			clear_logs)
+				flock -n 9 || fail '正在同步配置，请稍后重试'
+				reply_logs clear
+				;;
+			save_log_settings) save_log_settings ;;
+			update_check|update_start)
+				# shellcheck source=root/usr/libexec/device-access-update.sh
+				. /usr/libexec/device-access-update.sh
+				case "$2" in
+					update_check) check_update ;;
+					update_start) start_update ;;
+				esac
+				;;
+			result)
+				json_load "$(cat)" || fail '无法读取同步任务'
+				requested_job=''
+				json_get_var requested_job job || fail '缺少同步任务编号'
+				if ! flock -sn 9; then
+					if [ -s "$job_dir/progress" ]; then
+						progress="$(cat "$job_dir/progress")"
+						json_load "$progress"
+						progress_job=''
+						if json_get_var progress_job job && [ "$requested_job" = "$progress_job" ]; then
+							printf '%s\n' "$progress"
+							exit
+						fi
+					fi
+					busy
+					exit
+				fi
+				if [ -s "$job_dir/result" ]; then
+					result="$(cat "$job_dir/result")"
+					json_load "$result"
+					last_job=''
+					if json_get_var last_job job && [ "$requested_job" = "$last_job" ]; then
+						printf '%s\n' "$result"
+						exit
+					fi
+				fi
+				fail '同步结果已过期，请刷新页面查看当前配置'
+				;;
+			*) fail '未知的审批操作' ;;
+		esac
+		;;
+	*) exit 1 ;;
+esac

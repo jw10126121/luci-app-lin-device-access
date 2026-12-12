@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+package=luci-app-lin-device-access
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if (( $# == 0 )); then
+    set -- 24.10.8 25.12.6
+fi
+
+for version in "$@"; do
+    case "$version" in
+        24.10.8|25.12.6) ;;
+        *) printf 'Unsupported SDK version: %s\n' "$version" >&2; exit 2 ;;
+    esac
+done
+
+if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
+    printf 'The OpenWrt SDK used here requires x86_64 Linux.\n' >&2
+    exit 2
+fi
+
+# Install the SDK prerequisites with apt, then run the build as a regular user.
+if (( EUID == 0 )); then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential bzip2 ca-certificates curl file gawk gettext git libncurses-dev \
+        libssl-dev pkg-config python3 python3-setuptools rsync time unzip wget zlib1g-dev zstd
+    workspace="$(mktemp -d)"
+    trap 'rm -rf "$workspace"' EXIT
+    cp -R "$repo/Makefile" "$repo/LICENSE" "$repo/NOTICE" "$repo/htdocs" "$repo/root" "$repo/scripts" "$workspace/"
+    chown -R nobody "$workspace"
+    runuser -u nobody -- env HOME="$workspace" \
+        bash "$workspace/scripts/build-openwrt.sh" "$@"
+    mkdir -p "$repo/dist"
+    cp -R "$workspace/dist/." "$repo/dist"
+    exit
+fi
+
+build_package() (
+    version="$1"
+    extension="$2"
+    output="$repo/dist/openwrt-$version"
+    url="https://downloads.openwrt.org/releases/$version/targets/x86/64"
+    temp="$(mktemp -d)"
+    trap 'rm -rf "$temp"' EXIT
+
+    cd "$temp"
+    curl --fail --silent --show-error --location --retry 3 "$url/sha256sums" -o sha256sums
+    archive="$(awk -v version="$version" '
+        { name = substr($2, 2) }
+        index(name, "openwrt-sdk-" version "-x86-64_") == 1 && name ~ /\.Linux-x86_64\.tar\.zst$/ {
+            print name
+            exit
+        }
+    ' sha256sums)"
+    if [[ -z "$archive" ]]; then
+        printf 'The OpenWrt %s SDK was not found in sha256sums.\n' "$version" >&2
+        exit 1
+    fi
+    curl --fail --silent --show-error --location --retry 3 "$url/$archive" -o "$archive"
+    awk -v name="*$archive" '$2 == name' sha256sums | sha256sum -c -
+    tar --zstd -xf "$archive"
+    cd "${archive%.tar.zst}"
+
+    pkg_dir="package/$package"
+    mkdir -p "$pkg_dir"
+    cp -a "$repo/Makefile" "$repo/LICENSE" "$repo/NOTICE" "$repo/htdocs" "$repo/root" "$pkg_dir/"
+    find "$pkg_dir/htdocs" "$pkg_dir/root" -type f -name .DS_Store -delete
+
+    # Keep the SDK's feed revisions. The release-tagged base feed can use a shallow clone.
+    awk '
+        $1 == "src-git-full" && $2 == "base" && $3 ~ /;v[0-9]/ { $1 = "src-git" }
+        $2 ~ /^(base|packages|luci)$/ || $3 == "base"
+    ' feeds.conf.default > feeds.conf
+    ./scripts/feeds update -a
+    ./scripts/feeds install luci-base rpcd-mod-luci flock curl
+
+    cat > .config <<EOF
+CONFIG_TARGET_x86=y
+CONFIG_TARGET_x86_64=y
+CONFIG_ALL_NONSHARED=n
+CONFIG_ALL_KMODS=n
+CONFIG_ALL=n
+CONFIG_PACKAGE_${package}=m
+EOF
+    make defconfig
+    grep -Fx "CONFIG_PACKAGE_${package}=m" .config
+    # Older GNU Make jobservers can fail in the SDK's recursive Lua build.
+    make -j1 "package/$package/compile" V=s
+
+    mapfile -t artifacts < <(find bin/packages -type f -name "${package}[-_]*.$extension")
+    if (( ${#artifacts[@]} != 1 )); then
+        printf 'Expected one %s package, found %s.\n' "$extension" "${#artifacts[@]}" >&2
+        exit 1
+    fi
+    if [[ "$extension" == ipk ]]; then
+        tar -xOzf "${artifacts[0]}" ./control.tar.gz | tar -xOzf - ./control > "$temp/ipk-control"
+        grep -Fx "Package: $package" "$temp/ipk-control"
+    fi
+    mkdir -p "$output"
+    install -m 0644 "${artifacts[0]}" "$output/"
+    apk_host="$PWD/staging_dir/host/bin/apk"
+    cd "$output"
+    filename="${artifacts[0]##*/}"
+    sha256sum "$filename" > SHA256SUMS
+    if [[ "$extension" == apk ]]; then
+        "$apk_host" mkndx --allow-untrusted -o device-access-packages.adb "$filename"
+        sha256sum device-access-packages.adb >> SHA256SUMS
+    fi
+    printf 'Built %s/%s\n' "$output" "$filename"
+)
+
+for version in "$@"; do
+    case "$version" in
+        24.10.8) build_package "$version" ipk ;;
+        25.12.6) build_package "$version" apk ;;
+    esac
+done

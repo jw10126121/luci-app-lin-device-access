@@ -1,0 +1,277 @@
+#!/bin/sh
+
+# Called by the RPC worker or by fw4 after refreshing its zone state.
+# shellcheck source=/dev/null
+. /usr/share/libubox/jshn.sh
+
+mac_pattern='^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
+config=/etc/config/device_access
+
+policy_get() {
+	# An explicit path reads the committed file without staged UCI deltas.
+	uci -q get "$config.$1"
+}
+
+valid_mac() {
+	printf '%s\n' "$1" | grep -Eq "$mac_pattern"
+}
+
+read_policy() {
+	local fallback listing section mac
+	policy_mode="$(policy_get main.mode)" || policy_mode=whitelist
+	allowed=''
+	blocked=''
+	archived=''
+	case "$policy_mode" in
+		whitelist)
+			fallback="$(policy_get main.mac)"
+			allowed="$(policy_get main.whitelist)" || allowed="$fallback"
+			policy_mode=deny
+			return
+			;;
+		blacklist)
+			fallback="$(policy_get main.mac)"
+			blocked="$(policy_get main.blacklist)" || blocked="$fallback"
+			policy_mode=allow
+			return
+			;;
+		allow|deny|rules)
+			allowed="$(policy_get main.whitelist)"
+			blocked="$(policy_get main.blacklist)"
+			if [ "$policy_mode" = rules ]; then policy_mode=allow; return; fi
+			;;
+		*) return 1 ;;
+	esac
+	listing="$(uci -q show "$config")" || return 1
+	for section in $(printf '%s\n' "$listing" | sed -n 's/^device_access\.\(device_[0-9a-f]\{12\}\)=device$/\1/p'); do
+		mac="$(policy_get "$section.mac")" || return 1
+		valid_mac "$mac" || return 1
+		[ "$section" = "device_$(printf '%s' "$mac" | tr -d :)" ] || return 1
+		if [ "$(policy_get "$section.removed")" = 1 ]; then
+			archived="${archived:+$archived }$mac"
+			continue
+		fi
+	done
+}
+
+zone_devices() {
+	local key name device devices zone_keys
+	json_select zones || return 1
+	json_get_keys zone_keys
+	for key in $zone_keys; do
+		json_select "$key" || return 1
+		json_get_var name name
+		case "$name" in
+			lan|guest)
+				json_get_values devices match_devices || devices=''
+				for device in $devices; do
+					# fw4 uses a trailing asterisk for device patterns.
+					case "${device%\*}" in ''|*[!a-zA-Z0-9_.:@+-]*) return 1 ;; esac
+				done
+				case "$name" in
+					lan) lan_devices="$devices" ;;
+					guest) guest_devices="$devices" ;;
+				esac
+				;;
+		esac
+		json_select .. || return 1
+	done
+}
+
+web_rules() {
+	local sections section endpoint host port match found=0
+	sections="$(uci -q show uhttpd)" || return 1
+	for section in $(printf '%s\n' "$sections" | sed -n 's/=uhttpd$//p'); do
+		for endpoint in $(uci -q get "$section.listen_http") $(uci -q get "$section.listen_https"); do
+			port="${endpoint##*:}"
+			case "$port" in ''|0*|*[!0-9]*) continue ;; esac
+			[ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || continue
+			host="${endpoint%:*}"
+			case "$host" in
+				"$port"|'') match='' ;;
+				0.0.0.0) match='meta nfproto ipv4 ' ;;
+				'[::]') match='meta nfproto ipv6 ' ;;
+				\[*\])
+					host="${host#\[}"
+					host="${host%\]}"
+					case "$host" in *[!0-9a-fA-F:.]*) return 1 ;; esac
+					match="ip6 daddr $host "
+					;;
+				*[!0-9.]*) return 1 ;;
+				*) match="ip daddr $host " ;;
+			esac
+			printf '\t\t%sfib daddr type local tcp dport %s return\n' "$match" "$port"
+			found=1
+		done
+	done
+	[ "$found" = 1 ]
+}
+
+match_ingress() {
+	local device
+	for device in $guest_devices; do
+		printf '\t\tiifname "%s" %s\n' "$device" "$1"
+	done
+	for device in $lan_devices; do
+		printf '\t\tiifname "%s" jump %s\n' "$device" "$2"
+	done
+}
+
+lan_policy() {
+	local target="$1"
+	printf '\tchain %s_policy {\n' "$target"
+	printf '\t\tether saddr @allowed ether saddr != @archived return\n'
+	printf '\t\tether saddr @blocked ether saddr != @archived goto %s\n' "$target"
+	if [ "$policy_mode" = deny ]; then
+		printf '\t\tgoto %s\n' "$target"
+	fi
+	printf '\t}\n'
+}
+
+stop_flow_offload() {
+	local rules handle
+	nft list flowtable inet fw4 ft >/dev/null 2>&1 || return 0
+	rules="$(nft -a list chain inet fw4 forward)" || return 1
+	# The standard fw4 rule can re-enrol established traffic from either
+	# direction. Remove it and clear the flowtable in the same transaction.
+	for handle in $(printf '%s\n' "$rules" | sed -nE \
+		's/^[[:space:]]*meta l4proto \{ tcp, udp \} flow (add|offload) @ft[[:space:]]+# handle ([0-9]+)$/\2/p'); do
+		printf 'delete rule inet fw4 forward handle %s\n' "$handle"
+	done
+	printf 'delete flowtable inet fw4 ft\n'
+}
+
+ruleset() {
+	local device
+	if [ "$enabled" = 0 ]; then
+		printf 'add table inet device_access\ndelete table inet device_access\n'
+		return
+	fi
+	# Replace our table atomically, including obsolete sets from older releases.
+	cat <<'NFT'
+add table inet device_access
+delete table inet device_access
+add table inet device_access
+add set inet device_access allowed { type ether_addr; }
+add set inet device_access blocked { type ether_addr; }
+add set inet device_access archived { type ether_addr; }
+NFT
+	update_set allowed "$allowed" &&
+		update_set blocked "$blocked" &&
+		update_set archived "$archived" || return 1
+	cat <<'NFT'
+table inet device_access {
+	chain limited {
+		udp sport 68 udp dport 67 ip daddr 255.255.255.255 return
+		meta nfproto ipv4 udp sport 68 udp dport 67 fib daddr type local return
+		udp sport 546 udp dport 547 ip6 daddr ff02::1:2 return
+		meta nfproto ipv6 udp sport 546 udp dport 547 fib daddr type local return
+		ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } return
+NFT
+	printf '%s\n' "$management_rules"
+	cat <<'NFT'
+		counter drop
+	}
+
+	chain lan_prerouting {
+NFT
+	# Look up the destination across all LAN interfaces, including routed LANs.
+	for device in $lan_devices; do
+		printf '\t\tfib daddr oifname "%s" return\n' "$device"
+	done
+	cat <<'NFT'
+		jump limited
+	}
+
+	chain lan_forward {
+		# Local web access must not grant access through a port forward.
+		ct status dnat counter drop
+NFT
+	for device in $lan_devices; do
+		printf '\t\toifname "%s" return\n' "$device"
+	done
+	cat <<'NFT'
+		counter drop
+	}
+NFT
+	lan_policy lan_prerouting
+	lan_policy lan_forward
+	cat <<'NFT'
+	chain prerouting {
+		type filter hook prerouting priority raw; policy accept;
+NFT
+	match_ingress 'jump limited' lan_prerouting_policy
+	cat <<'NFT'
+	}
+
+	chain forward {
+		type filter hook forward priority filter - 1; policy accept;
+NFT
+	match_ingress 'counter drop' lan_forward_policy
+	cat <<'NFT'
+	}
+}
+NFT
+}
+
+load_rules() (
+	local batch offload_commands=''
+	if [ "$enabled" = 1 ]; then
+		offload_commands="$(stop_flow_offload)" || return 1
+	fi
+	umask 077
+	batch="$(mktemp /tmp/device-access-rules.XXXXXX)" || return 1
+	trap 'rm -f "$batch"' EXIT
+	{
+		printf '%s\n' "$offload_commands" &&
+		ruleset
+	} >"$batch" || return 1
+	nft "$@" -f "$batch"
+)
+
+update_set() {
+	local set="$1" entries="$2" mac separator=''
+	printf 'flush set inet device_access %s\n' "$set"
+	[ -n "$entries" ] || return 0
+	printf 'add element inet device_access %s { ' "$set"
+	for mac in $entries; do
+		valid_mac "$mac" || return 1
+		printf '%s%s' "$separator" "$mac"
+		separator=', '
+	done
+	printf ' }\n'
+}
+
+read_scope() {
+	management_rules="$(web_rules)" || {
+		echo 'device-access: 无法读取 uHTTPd 的 LuCI 监听地址和端口' >&2
+		return 1
+	}
+	lan_devices=''
+	guest_devices=''
+	if ! json_load_file /var/run/fw4.state || ! zone_devices; then
+		echo 'device-access: 无法读取 firewall4 的 LAN 和访客接口' >&2
+		return 1
+	fi
+}
+
+set -f
+case "$1" in
+	preflight)
+		read_scope && [ -n "$lan_devices" ] || exit 1
+		enabled=1
+		policy_mode=deny
+		load_rules -c
+		exit $?
+		;;
+esac
+
+enabled="$(policy_get main.enabled)" || exit 1
+backend="$(policy_get main.backend)"
+if [ "$backend" != nft ]; then enabled=0; fi
+
+if [ "$enabled" = 1 ]; then
+	read_policy && read_scope || exit 1
+fi
+
+load_rules
