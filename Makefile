@@ -7,7 +7,7 @@ LUCI_PKGARCH:=all
 # The SDK's CSSTidy strips the device list's container queries.
 LUCI_MINIFY_CSS:=0
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 PKG_LICENSE:=Apache-2.0 ISC
 PKG_LICENSE_FILES:=LICENSE NOTICE
 

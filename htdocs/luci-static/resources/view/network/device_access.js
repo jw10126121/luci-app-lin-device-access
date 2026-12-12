@@ -951,7 +951,7 @@ return view.extend({
 	},
 
 	operationCell(device) {
-		const { mac, manual, bound } = device;
+		const { mac, bound } = device;
 		const name = device.name || mac;
 		const editable = !this.readonly && !this.working;
 		const ruleSelect = E('select', {
@@ -965,8 +965,8 @@ return view.extend({
 					this.configureDevice(mac);
 					this.setDeviceRule(mac, rule);
 				}, name === mac ? [] : [mac]);
-				this.drawTable();
-				(this.table.querySelector(`[data-rule-mac="${mac}"]`) ?? this.networkSelect).focus({ preventScroll: true });
+				ruleSelect.value = '';
+				this.drawTable(device);
 			}
 		}, [
 			E('option', { value: '', disabled: '', hidden: '', selected: '' }, '联网设置'),
@@ -980,17 +980,21 @@ return view.extend({
 				'aria-label': `${name}的设备策略`, 'data-policy-mac': mac,
 				click: () => this.showDevicePolicy({ device })
 			}, '编辑'),
-			...(!this.readonly && !this.devices.bindingError && manual && !bound ? [E('button', {
-				type: 'button', class: 'btn cbi-button device-access-remove',
-				disabled: !editable ? '' : null,
-				'aria-label': `删除 ${name}`,
-				click: () => this.removeRecord(device)
-			}, '删除')] : [])
+			...(!this.readonly && !this.devices.bindingError && device.manual && !bound ? [this.removeButton(device)] : [])
 		]);
 		return E('td', { class: 'td device-access-operations' }, [
 			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '操作'),
 			controls
 		]);
+	},
+
+	removeButton(device) {
+		return E('button', {
+			type: 'button', class: 'btn cbi-button device-access-remove',
+			disabled: this.working ? '' : null,
+			'aria-label': `删除 ${device.name || device.mac}`,
+			click: () => this.removeRecord(device)
+		}, '删除');
 	},
 
 	sortHeader(key, title) {
@@ -1020,7 +1024,7 @@ return view.extend({
 		}, button);
 	},
 
-	drawTable() {
+	drawTable(changedDevice) {
 		const query = normalizeMac(this.search) || this.search.trim().toLowerCase();
 		const { leases, hosts, connections, online, ssids, addresses } = this.devices;
 		const filtered = query || this.presenceFilter || this.connectionFilter || this.networkFilter;
@@ -1087,10 +1091,24 @@ return view.extend({
 			});
 		}
 
+		// Keep the live select in place when a rule change leaves the row in the same position.
+		if (changedDevice) {
+			const index = rows.findIndex(device => device.mac === changedDevice.mac);
+			const row = this.table.rows[index + 1];
+			if (index >= 0 && row?.dataset.deviceMac === changedDevice.mac) {
+				const newlyManual = !changedDevice.manual && rows[index].manual;
+				Object.assign(changedDevice, rows[index]);
+				row.querySelector('.device-access-access').replaceWith(this.networkCell(changedDevice));
+				if (newlyManual && !changedDevice.bound && !this.devices.bindingError)
+					row.querySelector('.da-network-controls').append(this.removeButton(changedDevice));
+				return;
+			}
+		}
+
 		this.rowCheckboxes = new Map();
 		this.selectAllButton.textContent = filtered ? '全选筛选结果' : '全选';
 		this.clearAllButton.textContent = '取消选择';
-		dom.content(this.table, [
+		this.table.replaceChildren(
 			E('tr', { class: 'tr table-titles' }, [
 				...(this.batchActive ? [E('th', { class: 'th device-access-membership', scope: 'col' }, '选择')] : []),
 				...[
@@ -1151,7 +1169,9 @@ return view.extend({
 			...(!rows.length ? [E('tr', { class: 'tr' }, [
 				E('td', { class: 'td device-access-empty', colspan: this.batchActive ? 8 : 7 }, filtered ? '没有匹配的设备。' : '暂无设备。可手动添加 MAC 地址。')
 			])] : [])
-		]);
+		);
+		if (changedDevice)
+			this.table.querySelector(`[data-rule-mac="${changedDevice.mac}"]`)?.focus({ preventScroll: true });
 		this.updateActions();
 	},
 
@@ -1401,9 +1421,9 @@ return view.extend({
 				]),
 				progress
 			]),
-			...(!this.hasPermission ? [E('div', { class: 'alert-message warning' }, '当前账号没有修改审批配置的权限。')] : []),
-			...(!Array.isArray(state.lists?.default) ? [E('div', { class: 'alert-message warning' }, '请更新审批后端后再修改配置。')] : []),
-			...(state.migration ? [E('div', { class: 'alert-message warning' },
+			...(!this.hasPermission ? [E('div', { class: 'device-access-warning' }, '当前账号没有修改审批配置的权限。')] : []),
+			...(!Array.isArray(state.lists?.default) ? [E('div', { class: 'device-access-warning' }, '请更新审批后端后再修改配置。')] : []),
+			...(state.migration ? [E('div', { class: 'device-access-warning' },
 				'点击「保存并应用」可更新审批规则。'
 				+ (state.legacy_nikki ? '迁移时会清理插件生成的旧版 Nikki 规则，服务可用时重启一次。' : ''))] : []),
 			this.leaseError, this.bindingError, this.connectionError,
@@ -1411,7 +1431,7 @@ return view.extend({
 			E('section', { class: 'device-access-panel', 'aria-labelledby': 'device-access-list' }, [
 				E('div', { class: 'device-access-list-tools' }, [
 					E('h3', { id: 'device-access-list' }, '设备列表'),
-					E('div', { class: 'device-access-toolbar' }, [
+					E('div', { class: 'device-access-toolbar device-access-filters' }, [
 						search,
 						E('label', { class: 'device-access-filter' }, ['在线状态', selectControl(presenceSelect)]),
 						E('label', { class: 'device-access-filter' }, ['连接方式', selectControl(connectionSelect)]),

@@ -52,13 +52,13 @@
 		.preview-refresh-actions { margin-inline-start: auto; justify-content: flex-end; }
 		.preview-refresh-actions .device-access-switch { white-space: nowrap; }
 		.device-access .device-access-list-tools .device-access-note:empty { display: none; }
-		@media (max-width: 400px) {
+		@container device-access (max-width: 400px) {
 			.device-access .preview-refresh-actions button.device-access-control { padding-inline: .35rem; }
 			.device-access .preview-refresh-actions :is(.device-access-switch, button.device-access-control) {
 				font-size: .8rem; gap: .3rem;
 			}
 		}
-		@media (max-width: 350px) {
+		@container device-access (max-width: 350px) {
 			.preview-list-actions .device-access-toolbar.preview-refresh-actions { gap: .25rem; }
 			.device-access .preview-refresh-actions :is(.device-access-switch, button.device-access-control) {
 				font-size: .75rem; gap: .2rem;
@@ -85,6 +85,7 @@
 		.cbi-page-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; padding: .75rem 0; border-top: 1px solid var(--border); }
 		.cbi-input-text, .cbi-input-select { border: 1px solid var(--border); border-radius: .4rem; padding: .4rem .55rem; background: var(--panel); }
 		#preview-modal { overflow-y: auto; max-height: calc(100dvh - 1.5rem); width: min(34rem, calc(100% - 1.5rem)); padding: 1.15rem; border: 1px solid var(--border); border-radius: .8rem; background: var(--panel); color: var(--ink); box-shadow: 0 10px 35px #0003; }
+		#preview-modal[data-locked] { position: fixed; inset: 0; margin: auto; width: min(28rem, calc(100% - 2rem)); }
 		#preview-modal::backdrop { background: #16202ca8; }
 		body:has(#preview-modal[open][data-locked]) { overflow: hidden; }
 		#preview-modal .device-access-progress progress { width: 100%; accent-color: var(--action); }
@@ -131,7 +132,7 @@
 	font: .78rem/1.5 ui-monospace, Consolas, monospace; tab-size: 2;
 }
 .preview-compact-sort { display: none !important; }
-@media (max-width: 1020px) {
+@container device-access (max-width: 1020px) {
 	.device-access .preview-compact-sort { display: inline-flex !important; }
 }
 @media (max-width: 600px) {
@@ -164,6 +165,14 @@
 	min-width: 0;
 }
 
+.device-access {
+	container: device-access / inline-size;
+	--da-space: 1rem;
+	--da-inset: 1.15rem;
+}
+
+.device-access *, .device-access *::before, .device-access *::after { box-sizing: border-box; }
+
 @media (prefers-color-scheme: dark) {
 	.device-access { color-scheme: dark; }
 }
@@ -177,7 +186,10 @@
 }
 
 .device-access .device-access-title {
-	margin: 0 0 .45rem;
+	margin: 0 0 .35rem;
+	padding: 0;
+	border: 0;
+	background: none;
 	color: var(--da-text);
 	font-size: 1.65rem;
 	font-weight: 680;
@@ -199,16 +211,32 @@
 
 .device-access .device-access-settings,
 .device-access .device-access-list-tools {
-	padding: .95rem 1.15rem;
+	padding: var(--da-space) var(--da-inset);
 }
 
 .device-access .device-access-settings {
-	background: var(--da-stripe);
-	border-inline-start: .25rem solid var(--da-accent);
+	display: grid;
+	align-items: center;
+	gap: .8rem 1.75rem;
+}
+
+.device-access .device-access-warning {
+	margin: .75rem 0 0;
+	padding: .6rem var(--da-inset);
+	border: 1px solid light-dark(#ead3a4, #634e2d);
+	border-radius: .6rem;
+	background: light-dark(#fff7e6, #352b1b);
+	color: light-dark(#764a08, #f7ca7c);
+	font-size: .875rem;
+	line-height: 1.5;
 }
 
 .device-access .device-access-panel h3 {
-	margin: 0 0 .8rem;
+	width: auto;
+	background: none;
+	margin: 0;
+	padding: 0;
+	border: 0;
 	color: var(--da-text);
 	font-size: 1.08rem;
 	font-weight: 680;
@@ -216,9 +244,10 @@
 }
 
 .device-access .device-access-settings-fields {
-	display: grid;
-	justify-items: start;
-	gap: .65rem;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: .75rem 1.75rem;
 }
 
 .device-access .device-access-settings-heading {
@@ -227,23 +256,27 @@
 	align-items: center;
 	justify-content: space-between;
 	gap: .6rem;
-	margin-bottom: .85rem;
 }
 
-.device-access .device-access-settings-heading h3 {
-	margin: 0;
+.device-access .device-access-settings-heading .device-access-toolbar { margin-inline-start: auto; }
+
+@container device-access (min-width: 54rem) {
+	.device-access .device-access-settings { grid-template-columns: auto 1fr auto; }
+	.device-access .device-access-settings-heading { display: contents; }
+	.device-access .device-access-settings-fields { grid-area: 1 / 2; }
+	.device-access .device-access-progress { grid-column: 1 / -1; margin: 0; }
 }
 
-.device-access .device-access-progress {
+.device-access-progress {
 	display: grid;
 	gap: .35rem;
 	margin-top: .8rem;
-	color: var(--da-accent);
+	color: var(--da-accent, CanvasText);
 	font-size: .875rem;
 	font-weight: 600;
 }
 
-.device-access .device-access-progress progress {
+.device-access-progress progress {
 	width: 100%;
 	height: .55rem;
 	accent-color: var(--da-accent);
@@ -288,6 +321,7 @@
 }
 
 .device-access .device-access-toolbar label {
+	margin: 0;
 	color: var(--da-text);
 	font-weight: 600;
 }
@@ -366,6 +400,7 @@
 
 .device-access .device-access-about p {
 	margin: 0;
+	line-height: 1.5;
 }
 
 .device-access .device-access-about strong {
@@ -380,9 +415,14 @@
 
 .device-access .device-access-stats {
 	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.25rem), 1fr));
+	grid-template-columns: repeat(8, minmax(0, 1fr));
 	gap: .7rem;
-	margin: .9rem 0;
+	margin: var(--da-space) 0;
+	padding: 0;
+}
+
+@container device-access (width < 72rem) {
+	.device-access .device-access-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 
 .device-access .device-access-stat {
@@ -399,6 +439,7 @@
 }
 
 .device-access .device-access-stat dt {
+	margin: 0;
 	grid-column: 2;
 	grid-row: 2;
 	color: var(--da-muted);
@@ -551,11 +592,12 @@
 
 .device-access .device-access-list-tools {
 	display: grid;
-	gap: .6rem;
+	grid-template-columns: minmax(0, 1fr);
+	gap: .8rem;
 }
 
-.device-access .device-access-list-tools h3 {
-	margin-bottom: .15rem;
+.device-access .device-access-filters {
+	gap: .65rem 1rem;
 }
 
 .device-access .device-access-control,
@@ -598,8 +640,13 @@
 
 .device-access .device-access-select select {
 	appearance: none;
-	padding-inline: .65rem 1.8rem;
+	width: 100%;
+	text-overflow: ellipsis;
+	padding: .3rem 1.8rem .3rem .65rem;
 }
+
+.device-access .device-access-filter .device-access-select { width: 5rem; }
+.device-access .device-access-filter:has(optgroup) .device-access-select { width: 9rem; }
 
 .device-access .device-access-select::after {
 	content: "";
@@ -652,6 +699,8 @@
 
 .device-access .device-access-search {
 	flex: 1 1 16rem;
+	padding: .4rem .75rem;
+	text-overflow: ellipsis;
 }
 
 .device-access .device-access-control::placeholder {
@@ -777,11 +826,13 @@
 	color: var(--da-muted);
 }
 
-@media (width > 1020px) {
+@container device-access (width > 1020px) {
 	.device-access .table { table-layout: fixed; }
+	.device-access .table .tr :is(.td, .th).device-access-operations { padding-inline: .5rem; }
 	.device-access .table .tr:nth-child(even) .td { background: var(--da-stripe); }
 	.device-access .table .tr:hover .td { background: var(--da-hover); }
-	.device-access .table :is([data-column="presence"], [data-column="connectionLabel"]) { width: 9%; }
+	.device-access .table [data-column="presence"] { width: 9%; }
+	.device-access .table [data-column="connectionLabel"] { width: 11%; }
 	.device-access .table [data-column="mac"] { width: 16%; }
 	.device-access .table [data-column="ip"] { width: 16%; }
 	.device-access .table [data-column="network"] { width: 8.25rem; }
@@ -789,12 +840,22 @@
 	.preview-network-controls { justify-content: center; }
 }
 
-@media (1020px < width <= 1120px) {
+@container device-access (1020px < width <= 1120px) {
 	.device-access .table :is(.th, .td) { padding-inline: .48rem; }
 	.device-access .table .device-access-membership { width: 3rem; }
 }
 
-@media (max-width: 1020px) {
+@container device-access (max-width: 1020px) {
+	.device-access .device-access-filters {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: .65rem;
+	}
+	.device-access .device-access-search { width: 100%; grid-column: 1 / -2; }
+	.device-access .device-access-filter { flex-direction: column; align-items: stretch; gap: .3rem; }
+	.device-access .device-access-filters .device-access-filter .device-access-select { width: 100%; }
+	.device-access .device-access-filters button { grid-area: 1 / -2; }
+
 	.device-access .device-access-table-scroll {
 		overflow: visible;
 		padding: .65rem;
@@ -906,26 +967,31 @@
 	.device-access .device-access-empty { grid-column: 1 / -1; }
 }
 
-@media (600px < width <= 1020px) {
+@container device-access (600px < width <= 1020px) {
 	.device-access .table .tr {
 		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 		grid-template-areas: "name presence" "mac ip" "connection membership" "access operations";
 	}
 }
 
-@media (max-width: 600px) {
-	.device-access .device-access-settings,
-	.device-access .device-access-logs,
-	.device-access .device-access-list-tools { padding: .8rem; }
+@container device-access (max-width: 600px) {
+	.device-access .device-access-panel, .device-access .device-access-warning { --da-inset: .8rem; --da-space: .8rem; }
+	.device-access .device-access-logs { padding: .8rem; }
+	.device-access .device-access-filters { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+	.device-access .device-access-filters button { grid-column: span 2 / -1; padding-inline: .25rem; }
+	.device-access .device-access-search { grid-column: 1 / -3; }
+	.device-access .device-access-search::placeholder { font-size: .85rem; }
+	.device-access .device-access-filter { grid-column: span 3; }
 	.device-access .device-access-stats {
-		grid-template-columns: repeat(3, minmax(0, 1fr));
+		grid-template-columns: repeat(4, minmax(0, 1fr));
 		gap: .45rem;
+		margin: .8rem 0;
 	}
-	.device-access .device-access-stat { gap: .2rem .35rem; padding: .45rem; }
-	.device-access .device-access-stat-icon { width: 1.7rem; height: 1.7rem; }
-	.device-access .device-access-stat dd { font-size: 1.25rem; }
-	.device-access .device-access-stat dt { font-size: .72rem; }
-	.device-access .device-access-search { flex-basis: 100%; }
+	.device-access .device-access-stat { grid-template-columns: 1fr; padding: .55rem .1rem; text-align: center; }
+	.device-access .device-access-stat-icon { display: none; }
+	.device-access .device-access-stat :is(dt, dd) { grid-column: 1; }
+	.device-access .device-access-stat dd { color: var(--da-tone); font-size: 1.25rem; }
+	.device-access .device-access-stat dt { font-size: .75rem; }
 	.device-access input:not([type="checkbox"]) { font-size: 1rem; }
 }
 	</style>
@@ -1890,7 +1956,7 @@ return view.extend({
 	},
 
 	operationCell(device) {
-		const { mac, manual, bound } = device;
+		const { mac, bound } = device;
 		const name = device.name || mac;
 		const editable = !this.readonly && !this.working;
 		const ruleSelect = E('select', {
@@ -1904,8 +1970,8 @@ return view.extend({
 					this.configureDevice(mac);
 					this.setDeviceRule(mac, rule);
 				}, name === mac ? [] : [mac]);
-				this.drawTable();
-				(this.table.querySelector(`[data-rule-mac="${mac}"]`) ?? this.networkSelect).focus({ preventScroll: true });
+				ruleSelect.value = '';
+				this.drawTable(device);
 			}
 		}, [
 			E('option', { value: '', disabled: '', hidden: '', selected: '' }, '联网设置'),
@@ -1919,17 +1985,21 @@ return view.extend({
 				'aria-label': `${name}的设备策略`, 'data-policy-mac': mac,
 				click: () => this.showDevicePolicy({ device })
 			}, '编辑'),
-			...(!this.readonly && !this.devices.bindingError && manual && !bound ? [E('button', {
-				type: 'button', class: 'btn cbi-button device-access-remove',
-				disabled: !editable ? '' : null,
-				'aria-label': `删除 ${name}`,
-				click: () => this.removeRecord(device)
-			}, '删除')] : [])
+			...(!this.readonly && !this.devices.bindingError && device.manual && !bound ? [this.removeButton(device)] : [])
 		]);
 		return E('td', { class: 'td device-access-operations' }, [
 			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '操作'),
 			controls
 		]);
+	},
+
+	removeButton(device) {
+		return E('button', {
+			type: 'button', class: 'btn cbi-button device-access-remove',
+			disabled: this.working ? '' : null,
+			'aria-label': `删除 ${device.name || device.mac}`,
+			click: () => this.removeRecord(device)
+		}, '删除');
 	},
 
 	sortHeader(key, title) {
@@ -1959,7 +2029,7 @@ return view.extend({
 		}, button);
 	},
 
-	drawTable() {
+	drawTable(changedDevice) {
 		const query = normalizeMac(this.search) || this.search.trim().toLowerCase();
 		const { leases, hosts, connections, online, ssids, addresses } = this.devices;
 		const filtered = query || this.presenceFilter || this.connectionFilter || this.networkFilter;
@@ -2026,10 +2096,24 @@ return view.extend({
 			});
 		}
 
+		// Keep the live select in place when a rule change leaves the row in the same position.
+		if (changedDevice) {
+			const index = rows.findIndex(device => device.mac === changedDevice.mac);
+			const row = this.table.rows[index + 1];
+			if (index >= 0 && row?.dataset.deviceMac === changedDevice.mac) {
+				const newlyManual = !changedDevice.manual && rows[index].manual;
+				Object.assign(changedDevice, rows[index]);
+				row.querySelector('.device-access-access').replaceWith(this.networkCell(changedDevice));
+				if (newlyManual && !changedDevice.bound && !this.devices.bindingError)
+					row.querySelector('.preview-network-controls').append(this.removeButton(changedDevice));
+				return;
+			}
+		}
+
 		this.rowCheckboxes = new Map();
 		this.selectAllButton.textContent = filtered ? '全选筛选结果' : '全选';
 		this.clearAllButton.textContent = '取消选择';
-		dom.content(this.table, [
+		this.table.replaceChildren(
 			E('tr', { class: 'tr table-titles' }, [
 				...(this.batchActive ? [E('th', { class: 'th device-access-membership', scope: 'col' }, '选择')] : []),
 				...[
@@ -2090,7 +2174,9 @@ return view.extend({
 			...(!rows.length ? [E('tr', { class: 'tr' }, [
 				E('td', { class: 'td device-access-empty', colspan: this.batchActive ? 8 : 7 }, filtered ? '没有匹配的设备。' : '暂无设备。可手动添加 MAC 地址。')
 			])] : [])
-		]);
+		);
+		if (changedDevice)
+			this.table.querySelector(`[data-rule-mac="${changedDevice.mac}"]`)?.focus({ preventScroll: true });
 		this.updateActions();
 	},
 
@@ -2340,9 +2426,9 @@ return view.extend({
 				]),
 				progress
 			]),
-			...(!this.hasPermission ? [E('div', { class: 'alert-message warning' }, '当前账号没有修改审批配置的权限。')] : []),
-			...(!state.lists ? [E('div', { class: 'alert-message warning' }, '请更新审批后端后再修改配置。')] : []),
-			...(state.migration ? [E('div', { class: 'alert-message warning' },
+			...(!this.hasPermission ? [E('div', { class: 'device-access-warning' }, '当前账号没有修改审批配置的权限。')] : []),
+			...(!state.lists ? [E('div', { class: 'device-access-warning' }, '请更新审批后端后再修改配置。')] : []),
+			...(state.migration ? [E('div', { class: 'device-access-warning' },
 				'点击「保存并应用」可更新审批规则。'
 				+ (state.legacy_nikki ? '迁移时会清理插件生成的旧版 Nikki 规则，服务可用时重启一次。' : ''))] : []),
 			this.leaseError, this.bindingError, this.connectionError,
@@ -2350,7 +2436,7 @@ return view.extend({
 			E('section', { class: 'device-access-panel', 'aria-labelledby': 'device-access-list' }, [
 				E('div', { class: 'device-access-list-tools' }, [
 					E('h3', { id: 'device-access-list' }, '设备列表'),
-					E('div', { class: 'device-access-toolbar' }, [
+					E('div', { class: 'device-access-toolbar device-access-filters' }, [
 						search,
 						E('label', { class: 'device-access-filter' }, ['在线状态', selectControl(presenceSelect)]),
 						E('label', { class: 'device-access-filter' }, ['连接方式', selectControl(connectionSelect)]),
@@ -2575,7 +2661,7 @@ return view.extend({
 		const applyFailure = scenarios.get('apply') === 'failure';
 		const stateKey = 'device-access.preview-network-policy-v1';
 		const initialState = {
-			ok: true, enabled: true, mode: 'allow', revision: '0', supported: true,
+			ok: true, enabled: false, mode: 'allow', revision: '0', supported: true,
 			update_supported: updateScenario !== 'old-backend',
 			lists: { default: [], whitelist: [mac.desktop], blacklist: [] }, manual_macs: [mac.printer, mac.manual],
 			records: { names: { [mac.printer]: '书房打印机', [mac.manual]: '示例手动设备' }, removed: {} },

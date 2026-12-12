@@ -1,4 +1,4 @@
-:is(.device-access, .device-access-editor-modal, .device-access-pending-modal) {
+:is(.device-access, .device-access-editor-modal, .device-access-pending-modal, .device-access-apply) {
 	--da-bg: light-dark(#fff, #1b2432);
 	--da-raised: light-dark(#f0f5fa, #222e40);
 	--da-stripe: light-dark(#f7f9fc, #1e2939);
@@ -22,22 +22,31 @@
 	min-width: 0;
 }
 
-.device-access { container: device-access / inline-size; }
-
-@media (prefers-color-scheme: dark) {
-	:is(.device-access, .device-access-editor-modal, .device-access-pending-modal) { color-scheme: dark; }
+.device-access {
+	container: device-access / inline-size;
+	--da-space: 1rem;
+	--da-inset: 1.15rem;
 }
 
-:is([data-darkmode="true"], [data-theme="dark"], [data-argon-mode="dark"], html.dark, body.dark) :is(.device-access, .device-access-editor-modal, .device-access-pending-modal) {
+.device-access *, .device-access *::before, .device-access *::after { box-sizing: border-box; }
+
+@media (prefers-color-scheme: dark) {
+	:is(.device-access, .device-access-editor-modal, .device-access-pending-modal, .device-access-apply) { color-scheme: dark; }
+}
+
+:is([data-darkmode="true"], [data-theme="dark"], [data-argon-mode="dark"], html.dark, body.dark) :is(.device-access, .device-access-editor-modal, .device-access-pending-modal, .device-access-apply) {
 	color-scheme: dark;
 }
 
-:is([data-darkmode="false"], [data-theme="light"], [data-argon-mode="light"]) :is(.device-access, .device-access-editor-modal, .device-access-pending-modal) {
+:is([data-darkmode="false"], [data-theme="light"], [data-argon-mode="light"]) :is(.device-access, .device-access-editor-modal, .device-access-pending-modal, .device-access-apply) {
 	color-scheme: light;
 }
 
 .device-access .device-access-title {
-	margin: 0 0 .45rem;
+	margin: 0 0 .35rem;
+	padding: 0;
+	border: 0;
+	background: none;
 	color: var(--da-text);
 	font-size: 1.65rem;
 	font-weight: 680;
@@ -196,6 +205,8 @@
 	.da-identity-fields { grid-template-columns: 1fr; }
 	.modal.device-access-editor-modal { padding: .85rem; }
 }
+
+.device-access .device-access-panel {
 	min-width: 0;
 	border: 1px solid var(--da-border);
 	border-radius: .75rem;
@@ -205,16 +216,32 @@
 
 .device-access .device-access-settings,
 .device-access .device-access-list-tools {
-	padding: .95rem 1.15rem;
+	padding: var(--da-space) var(--da-inset);
 }
 
 .device-access .device-access-settings {
-	background: var(--da-stripe);
-	border-inline-start: .25rem solid var(--da-accent);
+	display: grid;
+	align-items: center;
+	gap: .8rem 1.75rem;
+}
+
+.device-access .device-access-warning {
+	margin: .75rem 0 0;
+	padding: .6rem var(--da-inset);
+	border: 1px solid light-dark(#ead3a4, #634e2d);
+	border-radius: .6rem;
+	background: light-dark(#fff7e6, #352b1b);
+	color: light-dark(#764a08, #f7ca7c);
+	font-size: .875rem;
+	line-height: 1.5;
 }
 
 .device-access .device-access-panel h3 {
-	margin: 0 0 .8rem;
+	width: auto;
+	background: none;
+	margin: 0;
+	padding: 0;
+	border: 0;
 	color: var(--da-text);
 	font-size: 1.08rem;
 	font-weight: 680;
@@ -222,9 +249,10 @@
 }
 
 .device-access .device-access-settings-fields {
-	display: grid;
-	justify-items: start;
-	gap: .65rem;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: .75rem 1.75rem;
 }
 
 .device-access .device-access-settings-heading {
@@ -233,21 +261,43 @@
 	align-items: center;
 	justify-content: space-between;
 	gap: .6rem;
-	margin-bottom: .85rem;
 }
 
-.device-access .device-access-settings-heading h3 {
-	margin: 0;
+.device-access .device-access-settings-heading .device-access-toolbar { margin-inline-start: auto; }
+
+@container device-access (min-width: 54rem) {
+	.device-access .device-access-settings { grid-template-columns: auto 1fr auto; }
+	.device-access .device-access-settings-heading { display: contents; }
+	.device-access .device-access-settings-fields { grid-area: 1 / 2; }
+	.device-access .device-access-progress { grid-column: 1 / -1; margin: 0; }
 }
 
 dialog.device-access-apply {
+	position: fixed;
+	inset: 0;
 	box-sizing: border-box;
 	width: min(28rem, calc(100% - 2rem));
-	border: 0;
-	border-radius: .5rem;
+	height: fit-content;
+	max-height: calc(100dvh - 2rem);
+	margin: auto;
 	padding: 1.25rem;
-	color-scheme: light dark;
+	border: 1px solid var(--da-border);
+	border-radius: .75rem;
+	background: var(--da-bg);
+	color: var(--da-text);
+	box-shadow: 0 .75rem 2.5rem #0003;
 	overflow-wrap: anywhere;
+}
+
+dialog.device-access-apply h4 {
+	margin: 0;
+	padding: 0;
+	border: 0;
+	background: none;
+	color: inherit;
+	font-size: 1.1rem;
+	font-weight: 650;
+	line-height: 1.4;
 }
 
 dialog.device-access-apply::backdrop { background: #0007; }
@@ -306,6 +356,7 @@ dialog.device-access-apply::backdrop { background: #0007; }
 }
 
 .device-access .device-access-toolbar label {
+	margin: 0;
 	color: var(--da-text);
 	font-weight: 600;
 }
@@ -384,6 +435,7 @@ dialog.device-access-apply::backdrop { background: #0007; }
 
 .device-access .device-access-about p {
 	margin: 0;
+	line-height: 1.5;
 }
 
 .device-access .device-access-about strong {
@@ -398,9 +450,14 @@ dialog.device-access-apply::backdrop { background: #0007; }
 
 .device-access .device-access-stats {
 	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.25rem), 1fr));
+	grid-template-columns: repeat(8, minmax(0, 1fr));
 	gap: .7rem;
-	margin: .9rem 0;
+	margin: var(--da-space) 0;
+	padding: 0;
+}
+
+@container device-access (width < 72rem) {
+	.device-access .device-access-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 
 .device-access .device-access-stat {
@@ -417,6 +474,7 @@ dialog.device-access-apply::backdrop { background: #0007; }
 }
 
 .device-access .device-access-stat dt {
+	margin: 0;
 	grid-column: 2;
 	grid-row: 2;
 	color: var(--da-muted);
@@ -569,11 +627,12 @@ dialog.device-access-apply::backdrop { background: #0007; }
 
 .device-access .device-access-list-tools {
 	display: grid;
-	gap: .6rem;
+	grid-template-columns: minmax(0, 1fr);
+	gap: .8rem;
 }
 
-.device-access .device-access-list-tools h3 {
-	margin-bottom: .15rem;
+.device-access .device-access-filters {
+	gap: .65rem 1rem;
 }
 
 .device-access .device-access-control,
@@ -616,8 +675,13 @@ dialog.device-access-apply::backdrop { background: #0007; }
 
 .device-access .device-access-select select {
 	appearance: none;
-	padding-inline: .65rem 1.8rem;
+	width: 100%;
+	text-overflow: ellipsis;
+	padding: .3rem 1.8rem .3rem .65rem;
 }
+
+.device-access .device-access-filter .device-access-select { width: 5rem; }
+.device-access .device-access-filter:has(optgroup) .device-access-select { width: 9rem; }
 
 .device-access .device-access-select::after {
 	content: "";
@@ -670,6 +734,8 @@ dialog.device-access-apply::backdrop { background: #0007; }
 
 .device-access .device-access-search {
 	flex: 1 1 16rem;
+	padding: .4rem .75rem;
+	text-overflow: ellipsis;
 }
 
 .device-access .device-access-control::placeholder {
@@ -797,9 +863,11 @@ dialog.device-access-apply::backdrop { background: #0007; }
 
 @container device-access (width > 1020px) {
 	.device-access .table { table-layout: fixed; }
+	.device-access .table .tr :is(.td, .th).device-access-operations { padding-inline: .5rem; }
 	.device-access .table .tr:nth-child(even) .td { background: var(--da-stripe); }
 	.device-access .table .tr:hover .td { background: var(--da-hover); }
-	.device-access .table :is([data-column="presence"], [data-column="connectionLabel"]) { width: 9%; }
+	.device-access .table [data-column="presence"] { width: 9%; }
+	.device-access .table [data-column="connectionLabel"] { width: 11%; }
 	.device-access .table [data-column="mac"] { width: 16%; }
 	.device-access .table [data-column="ip"] { width: 16%; }
 	.device-access .table [data-column="network"] { width: 8.25rem; }
@@ -813,6 +881,16 @@ dialog.device-access-apply::backdrop { background: #0007; }
 }
 
 @container device-access (max-width: 1020px) {
+	.device-access .device-access-filters {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: .65rem;
+	}
+	.device-access .device-access-search { width: 100%; grid-column: 1 / -2; }
+	.device-access .device-access-filter { flex-direction: column; align-items: stretch; gap: .3rem; }
+	.device-access .device-access-filters .device-access-filter .device-access-select { width: 100%; }
+	.device-access .device-access-filters button { grid-area: 1 / -2; }
+
 	.device-access .device-access-table-scroll {
 		overflow: visible;
 		padding: .65rem;
@@ -932,18 +1010,22 @@ dialog.device-access-apply::backdrop { background: #0007; }
 }
 
 @container device-access (max-width: 600px) {
-	.device-access .device-access-settings,
-	.device-access .device-access-logs,
-	.device-access .device-access-list-tools { padding: .8rem; }
+	.device-access .device-access-panel, .device-access .device-access-warning { --da-inset: .8rem; --da-space: .8rem; }
+	.device-access .device-access-logs { padding: .8rem; }
+	.device-access .device-access-filters { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+	.device-access .device-access-filters button { grid-column: span 2 / -1; padding-inline: .25rem; }
+	.device-access .device-access-search { grid-column: 1 / -3; }
+	.device-access .device-access-search::placeholder { font-size: .85rem; }
+	.device-access .device-access-filter { grid-column: span 3; }
 	.device-access .device-access-stats {
-		grid-template-columns: repeat(3, minmax(0, 1fr));
+		grid-template-columns: repeat(4, minmax(0, 1fr));
 		gap: .45rem;
+		margin: .8rem 0;
 	}
-	.device-access .device-access-stat { gap: .2rem .35rem; padding: .45rem; }
-	.device-access .device-access-stat-icon { width: 1.7rem; height: 1.7rem; }
-	.device-access .device-access-stat dd { font-size: 1.25rem; }
-	.device-access .device-access-stat dt { font-size: .72rem; }
-	.device-access .device-access-search { flex-basis: 100%; }
+	.device-access .device-access-stat { grid-template-columns: 1fr; padding: .55rem .1rem; text-align: center; }
+	.device-access .device-access-stat-icon { display: none; }
+	.device-access .device-access-stat :is(dt, dd) { grid-column: 1; }
+	.device-access .device-access-stat dd { color: var(--da-tone); font-size: 1.25rem; }
+	.device-access .device-access-stat dt { font-size: .75rem; }
 	.device-access input:not([type="checkbox"]) { font-size: 1rem; }
 }
-	</style>
