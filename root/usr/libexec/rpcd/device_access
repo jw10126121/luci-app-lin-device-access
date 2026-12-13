@@ -11,6 +11,7 @@ event_log=$event_dir/events.log
 firewall_rules='device_access_allow_wan device_access_reject_wan device_access_guest_reject_wan shua_allow_wan shua_reject_wan shua_guest_reject_wan'
 nikki_rules='device_access_allow device_access_deny shua_allow shua_deny'
 approval_firewall=/usr/libexec/device-access-firewall
+traffic_script=/usr/libexec/device-access-traffic
 mac_pattern='^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
 
 reply_error() {
@@ -364,6 +365,7 @@ EOF_DRAFT_PARSE
 	json_add_string revision "$revision"
 	json_add_boolean supported 1
 	json_add_boolean rules_supported 1
+	if traffic_enabled; then json_add_boolean traffic_enabled 1; else json_add_boolean traffic_enabled 0; fi
 	json_add_boolean update_supported 1
 	# The settings card only needs the local package database, even when offline.
 	if [ -r /usr/libexec/device-access-update.sh ]; then
@@ -926,6 +928,46 @@ delete_if_present() {
 	if get "$1" >/dev/null; then uci delete "$1"; fi
 }
 
+traffic_enabled() {
+	[ "$(get firewall.device_access_traffic.path)" = "$traffic_script" ] &&
+		[ "$(get firewall.device_access_traffic.enabled)" != 0 ]
+}
+
+set_traffic() {
+	local enable action section=firewall.device_access_traffic
+	flock -n 9 || fail '正在同步配置，请稍后重试'
+	json_load "$(cat)" && json_is_a enabled boolean && json_get_var enable enabled || fail '无效的网速统计开关'
+	exec 8>/var/run/fw4.lock || fail '无法获取防火墙锁'
+	flock -xn 8 || fail '防火墙正在更新，请稍后重试'
+	check_clean firewall
+	if get "$section" >/dev/null && [ "$(get "$section.path")" != "$traffic_script" ]; then
+		fail '网速统计的防火墙配置名称已被占用'
+	fi
+	exec 7>/var/run/device-access-traffic.lock || fail '无法锁定网速统计'
+	flock -x 7 || fail '无法锁定网速统计'
+	if [ "$enable" = 1 ]; then action=check; else action=stop; fi
+	ucode "$traffic_script.uc" "$action" >&2 || fail '无法更新网速统计，请检查 LAN 接口和 nftables 支持'
+	# Only the fw4 include is persistent. Leave access policy drafts untouched.
+	if ! {
+		if [ "$enable" = 1 ]; then
+			uci set "$section=include" &&
+			uci set "$section.type=script" &&
+			uci set "$section.path=$traffic_script" &&
+			uci set "$section.fw4_compatible=1" &&
+			uci set "$section.enabled=1"
+		else
+			delete_if_present "$section"
+		fi && uci commit firewall
+	}; then
+		uci -q revert "$section"
+		fail '无法保存网速统计设置'
+	fi
+	json_init
+	json_add_boolean ok 1
+	json_add_boolean enabled "$enable"
+	json_dump
+}
+
 stage_firewall() {
 	local rule
 	for rule in $firewall_rules; do
@@ -1318,11 +1360,12 @@ busy() {
 
 case "$1" in
 	list)
-		printf '%s\n' '{"status":{},"connections":{},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":""},"save":{"revision":"","operations":[]},"apply":{"revision":"","operations":[]},"discard":{"revision":""},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
+		printf '%s\n' '{"status":{},"connections":{},"traffic":{},"set_traffic":{"enabled":false},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":""},"save":{"revision":"","operations":[]},"apply":{"revision":"","operations":[]},"discard":{"revision":""},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
 		;;
 	call)
 		case "$2" in
 			connections) reply_connections; exit ;;
+			traffic) exec ucode "$traffic_script.uc" sample ;;
 			logs) reply_logs; exit ;;
 		esac
 		exec 9>/var/lock/devices_wan_access.lock || fail '无法获取联网控制锁'
@@ -1353,6 +1396,7 @@ case "$1" in
 				reply_logs clear
 				;;
 			save_log_settings) save_log_settings ;;
+			set_traffic) set_traffic ;;
 			update_check|update_start)
 				# shellcheck source=root/usr/libexec/device-access-update.sh
 				. /usr/libexec/device-access-update.sh

@@ -1,0 +1,256 @@
+// Keep the accounting table independent of policy edits and proxy rules.
+import * as fs from 'fs';
+import { cursor } from 'uci';
+
+const runtime = '/var/run/device-access-traffic';
+const timeout = 30;
+const cacheTTL = 0.75; // Below the fastest selectable interval (1 second).
+
+function uptime() {
+	return +split(fs.readfile('/proc/uptime'), ' ')[0];
+}
+
+function clientDevices() {
+	let devices = [];
+	let state = json(fs.readfile('/var/run/fw4.state'));
+	for (let zone in state.zones) {
+		if (zone.name != 'lan' && zone.name != 'guest')
+			continue;
+		for (let dev in zone.match_devices) {
+			if (!match(dev, /^[a-zA-Z0-9_.:@+-]+\*?$/))
+				die('无效的客户端接口');
+			push(devices, dev);
+		}
+	}
+	if (!length(devices))
+		die('未找到 LAN 或访客接口');
+	return devices;
+}
+
+function configure(enable, check) {
+	let rules = 'add table inet device_access_traffic\ndelete table inet device_access_traffic\n';
+	if (enable) {
+		let ingress = '', egress = '', local = '', forwarded = '';
+		for (let dev in clientDevices()) {
+			ingress += `iifname "${dev}" goto upload\n`;
+			forwarded += `iifname "${dev}" return\n`;
+			egress += `oifname "${dev}" goto download\n`;
+			local += `fib daddr oifname "${dev}" return\n`;
+		}
+		// Count after device_access's raw hook but before TPROXY/redirect.
+		// On the return path wait for reverse NAT to restore the remote IP.
+		rules += `table inet device_access_traffic {
+			set tx { type ether_addr; flags dynamic,timeout; timeout 5m; size 4096; }
+			set rx4 { type ipv4_addr; flags dynamic,timeout; timeout 5m; size 4096; }
+			set rx6 { type ipv6_addr; flags dynamic,timeout; timeout 5m; size 8192; }
+			chain upload {
+				fib daddr type { local, broadcast, multicast } return
+				${local}
+				update @tx { ether saddr counter }
+			}
+			chain download {
+				fib saddr type local return
+				ip daddr { 224.0.0.0/4, 255.255.255.255 } return
+				ip6 daddr ff00::/8 return
+				update @rx4 { ip daddr counter }
+				update @rx6 { ip6 daddr counter }
+			}
+			chain pre {
+				type filter hook prerouting priority raw + 1; policy accept;
+				${ingress}
+			}
+			chain post {
+				type filter hook postrouting priority srcnat + 1; policy accept;
+				${forwarded}
+				${egress}
+			}
+		}\n`;
+	}
+	let pipe = fs.popen(check ? 'exec nft -c -f -' : 'exec nft -f -', 'w');
+	pipe.write(rules);
+	if (pipe.close() != 0)
+		die('无法更新实时网速统计规则');
+}
+
+function readCommand(cmd) {
+	let pipe = fs.popen(cmd);
+	let data = pipe.read('all');
+	if (pipe.close() != 0)
+		die('无法读取网速统计数据');
+	return data;
+}
+
+function clientInterface(devices, name) {
+	for (let dev in devices) {
+		if (substr(dev, -1) == '*' ? index(name, substr(dev, 0, -1)) == 0 : dev == name)
+			return true;
+	}
+	return false;
+}
+
+function neighbors() {
+	let devices = clientDevices();
+	let addresses = {};
+	for (let line in split(readCommand('exec ip neigh show'), '\n')) {
+		let entry = match(trim(line), /^(\S+) dev (\S+) lladdr ([0-9a-f:]{17}) .*\b(REACHABLE|STALE|DELAY|PROBE|PERMANENT|NOARP)$/i);
+		if (!entry || !clientInterface(devices, entry[2]))
+			continue;
+		let ip = entry[1], mac = lc(entry[3]);
+		// Ambiguous or unresolved IPs still need a baseline, never charge
+		// their previous bytes to a newly discovered owner.
+		addresses[ip] = (exists(addresses, ip) && addresses[ip] != mac) ? null : mac;
+	}
+	return addresses;
+}
+
+function sample(previous) {
+	let snapshot = json(readCommand('exec nft -j list table inet device_access_traffic'));
+	let time = uptime();
+	let addresses = neighbors(), counters = {}, handle, sets = 0;
+	for (let item in snapshot.nftables) {
+		if (item.table)
+			handle = item.table.handle;
+		let set = item.set;
+		if (!set || index(['tx', 'rx4', 'rx6'], set.name) < 0)
+			continue;
+		sets++;
+		for (let element in set.elem) {
+			let key = element.elem.val, bytes = element.elem.counter.bytes;
+			if (!key || bytes == null)
+				die('当前 nftables 无法读取独立计数器');
+			counters[key] = set.name == 'tx' ? [lc(key), 0, bytes] : [addresses[key], bytes, 0];
+		}
+	}
+	if (sets != 3 || handle == null)
+		die('统计规则不完整，请重新开启实时网速');
+	let result = { ok: true, time, generation: trim(fs.readfile('/proc/sys/kernel/random/boot_id')) + ':' + handle, counters };
+	if (previous && previous.generation == result.generation && time - previous.checked < 10) {
+		result.checked = previous.checked;
+		if (previous.warning)
+			result.warning = previous.warning;
+	}
+	else {
+		result.checked = time;
+		if (system('exec nft list flowtable inet fw4 ft >/dev/null 2>&1') == 0)
+			result.warning = '检测到流量分载，部分流量可能未计入网速。';
+	}
+	return result;
+}
+
+// Serialize cache misses, expiry, fw4 reload and the switch's UCI commit.
+// Close on exec so the timer never inherits the request's lock.
+function lock() {
+	let file = fs.open(runtime + '.lock', 'we');
+	if (!file || !file.lock('x'))
+		die('无法锁定网速统计');
+	return file;
+}
+
+function remaining() {
+	return +(fs.readfile(runtime + '.expires') || 0) - uptime();
+}
+
+function stop() {
+	configure(false);
+	fs.unlink(runtime + '.expires');
+	fs.unlink(runtime + '.json');
+}
+
+// One sleeping timer per router. It rechecks the deadline under the same
+// lock as the readers, so an older timeout cannot remove a new session.
+function watch() {
+	let owner = fs.open(runtime + '.timer', 'we');
+	if (!owner.lock('xn'))
+		return;
+	while (true) {
+		let guard = lock();
+		let delay = remaining();
+		if (delay <= 0) {
+			if (fs.stat(runtime + '.expires'))
+				stop();
+			owner.close();
+			guard.close();
+			return;
+		}
+		guard.close();
+		sleep(int(delay * 1000) + 1);
+	}
+}
+
+function renew() {
+	let owner = fs.open(runtime + '.timer', 'we');
+	if (owner.lock('xn')) {
+		owner.close();
+		if (system('ucode /usr/libexec/device-access-traffic.uc watch </dev/null >/dev/null 2>&1 &') != 0)
+			die('无法启动网速计时器');
+	}
+	if (!fs.writefile(runtime + '.expires', '' + (uptime() + timeout)))
+		die('无法更新网速计时器');
+}
+
+function request() {
+	let uci = cursor();
+	let config = uci.get_all('firewall', 'device_access_traffic');
+	if (config?.path != '/usr/libexec/device-access-traffic' || config.enabled == '0')
+		return { ok: true, enabled: false };
+
+	let active = remaining() > 0;
+	let previous = null;
+	if (active) {
+		let cached = fs.readfile(runtime + '.json');
+		if (cached) {
+			try { previous = json(cached); } catch (e) { /* Rebuild a partial cache. */ }
+		}
+	}
+	renew();
+	if (previous && uptime() - previous.time < cacheTTL)
+		return previous;
+	if (!active)
+		configure(true);
+	let result = sample(previous);
+	fs.writefile(runtime + '.json', sprintf('%J', result), 0600);
+	return result;
+}
+
+try {
+	let action = ARGV[0];
+	if (action == 'watch')
+		watch();
+	else if (action == 'sample') {
+		let guard = lock();
+		let result;
+		try { result = request(); }
+		catch (e) {
+			// Retry from a fresh ruleset on the next poll.
+			stop();
+			die(e.message);
+		}
+		guard.close();
+		delete result.checked;
+		print(result, '\n');
+	}
+	else if (action == 'reload') {
+		let guard = lock();
+		fs.unlink(runtime + '.json');
+		if (remaining() > 0)
+			configure(true);
+		else
+			stop();
+		guard.close();
+	}
+	// The switch holds the lock until its UCI commit is complete.
+	else if (action == 'check')
+		configure(true, true);
+	else if (action == 'stop')
+		stop();
+	else
+		exit(1);
+}
+catch (err) {
+	if (ARGV[0] == 'sample')
+		print({ ok: false, error: '无法读取实时网速，请检查防火墙或重新开启统计。' }, '\n');
+	else {
+		warn(err.message, '\n');
+		exit(1);
+	}
+}

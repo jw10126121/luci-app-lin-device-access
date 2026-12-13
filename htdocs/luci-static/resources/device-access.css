@@ -198,7 +198,7 @@
 	font: .78rem/1.5 ui-monospace, Consolas, monospace; tab-size: 2;
 }
 .da-compact-sort { display: none !important; }
-@container device-access (max-width: 1020px) {
+@container device-access (max-width: 1120px) {
 	.device-access .da-compact-sort { display: inline-flex !important; }
 }
 @media (max-width: 600px) {
@@ -773,6 +773,54 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	border-color: light-dark(#ab283c, #fa98a5);
 }
 
+.device-access .da-traffic-bar {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: .6rem 1.25rem;
+}
+.device-access .da-traffic-totals, .device-access .da-traffic-options {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: .5rem 1rem;
+}
+.device-access .da-traffic-options { margin-inline-start: auto; }
+.device-access .da-traffic-totals strong { font-size: 1rem; min-width: 8em; }
+.device-access .da-rate {
+	display: block;
+	white-space: nowrap;
+	font-variant-numeric: tabular-nums;
+	font-weight: 600;
+	color: var(--da-muted);
+}
+.device-access .da-rate[data-active="down"] { color: var(--da-green); }
+.device-access .da-rate[data-active="up"] { color: var(--da-accent); }
+.device-access .table .td.da-traffic { font-size: .8rem; line-height: 1.55; }
+@container device-access (width > 1120px) {
+	.device-access .table:has(.da-speed-column) :is(.th, .td) { padding-inline: .25rem; }
+	.device-access .table .th.da-speed-column { width: 6.7rem; }
+	.device-access .table:has(.da-speed-column) [data-column="ip"] { width: 8.25rem; }
+	.device-access .table:has(.da-speed-column) [data-column="mac"] { width: 9.25rem; }
+	.device-access .table:has(.da-speed-column) .device-access-address { font-size: .76rem; }
+	.device-access .table:has(.da-speed-column) .device-access-operations { width: 13rem; }
+	.device-access .table:has(.da-speed-column) .device-access-membership { width: 3rem; }
+}
+.device-access .da-traffic-message { color: var(--da-muted); font-size: .82rem; }
+.device-access .da-traffic-message:empty { display: none; }
+@container device-access (width <= 1120px) {
+	.device-access .table .device-access-device .td.da-traffic {
+		grid-area: traffic;
+		display: flex;
+		flex-wrap: wrap;
+		gap: .25rem 1.2rem;
+	}
+}
+@container device-access (width <= 740px) {
+	.device-access .da-traffic-options { margin-inline-start: 0; }
+	.device-access .da-traffic-totals { width: 100%; }
+}
+
 .device-access .device-access-table-scroll {
 	overflow-x: auto;
 	border-top: 1px solid var(--da-border);
@@ -846,7 +894,32 @@ dialog.device-access-apply::backdrop { background: #0007; }
 .device-access .device-access-name { font-weight: 600; }
 .device-access .da-dhcp-name { display: block; color: var(--da-muted); font-size: inherit; font-weight: 400; }
 .device-access .table :is(.device-access-name, .device-access-connection) { overflow-wrap: anywhere; }
-.da-ip-list { display: inline-grid; gap: .15rem; vertical-align: top; }
+.da-ip-list { display: inline-grid; max-width: 100%; gap: .15rem; vertical-align: top; }
+.device-access .da-ip-summary {
+	min-width: 0;
+	min-height: 0;
+	padding: 0;
+	border: 0;
+	background: none;
+	box-shadow: none;
+	font: inherit;
+	text-align: inherit;
+	color: var(--da-accent);
+	text-decoration: underline dotted;
+	text-underline-offset: .2em;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	cursor: pointer;
+}
+.device-access .da-ip-summary:hover { text-decoration-style: solid; }
+.da-ip-details { display: grid; gap: .75rem; margin-block: 1rem; }
+.da-ip-details code {
+	white-space: normal;
+	overflow-wrap: anywhere;
+	-webkit-user-select: all;
+	user-select: all;
+}
 .device-access .device-access-mobile-label { display: none; }
 .device-access .device-access-sources {
 	display: flex;
@@ -883,7 +956,7 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	color: var(--da-muted);
 }
 
-@container device-access (width > 1020px) {
+@container device-access (width > 1120px) {
 	.device-access .table { table-layout: fixed; }
 	.device-access .table .tr :is(.td, .th).device-access-operations { padding-inline: .5rem; }
 	.device-access .table .tr:nth-child(even) .td { background: var(--da-stripe); }
@@ -899,7 +972,7 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	.da-network-controls { justify-content: center; }
 }
 
-@container device-access (1020px < width <= 1150px) {
+@container device-access (1120px < width <= 1150px) {
 	.device-access .device-access-filters { column-gap: .6rem; }
 	.device-access .device-access-search { flex-basis: 13rem; }
 	.device-access .device-access-filter:has(optgroup) .device-access-select { width: 6.5rem; }
@@ -917,7 +990,7 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	.device-access .table [data-column="network"] { width: 7rem; }
 }
 
-@container device-access (max-width: 1020px) {
+@container device-access (max-width: 1120px) {
 	.device-access .device-access-filters {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -953,6 +1026,7 @@ dialog.device-access-apply::backdrop { background: #0007; }
 			"mac mac"
 			"ip ip"
 			"connection membership"
+			"traffic traffic"
 			"source source"
 			"access access"
 			"operations operations";
@@ -1048,10 +1122,10 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	.device-access .device-access-empty { grid-column: 1 / -1; }
 }
 
-@container device-access (600px < width <= 1020px) {
+@container device-access (600px < width <= 1120px) {
 	.device-access .table .tr {
 		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-		grid-template-areas: "name presence" "mac ip" "connection membership" "source source" "access operations";
+		grid-template-areas: "name presence" "mac ip" "connection membership" "traffic source" "access operations";
 	}
 }
 

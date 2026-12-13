@@ -1,0 +1,3 @@
+#!/bin/sh
+# fw4 sources script includes under its own lock. Statistics are optional.
+ucode /usr/libexec/device-access-traffic.uc reload || logger -t device-access '无法恢复实时网速统计'
