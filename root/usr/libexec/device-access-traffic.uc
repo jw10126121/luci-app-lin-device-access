@@ -208,7 +208,7 @@ function request() {
 	if (!active)
 		configure(true);
 	let result = sample(previous);
-	fs.writefile(runtime + '.json', sprintf('%J', result), 0600);
+	fs.writefile(runtime + '.json', sprintf('%J', result));
 	return result;
 }
 

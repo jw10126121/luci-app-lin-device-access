@@ -120,9 +120,6 @@
 .preview-network-summary {
 	display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: .25rem .4rem;
 }
-.device-access .preview-network-summary .device-access-mobile-label {
-	min-width: 0; margin: 0;
-}
 .preview-operation-list { margin-block: .7rem 0; padding-inline-start: 1.55rem; }
 .preview-operation-list > li { padding: .65rem .25rem; border-bottom: 1px solid var(--border); }
 .preview-operation-detail { margin: .2rem 0 0; color: var(--subtle); overflow-wrap: anywhere; }
@@ -368,26 +365,44 @@
 
 .device-access .device-access-switch span {
 	display: inline-flex;
+	flex: none;
 	align-items: center;
-	width: 2.15rem;
-	height: 1.15rem;
-	padding: .14rem;
-	box-sizing: border-box;
+	justify-content: space-between;
+	width: 2.4rem;
+	height: 1.3rem;
+	padding: .15rem;
 	border-radius: 1rem;
-	background: var(--da-muted);
+	background: light-dark(#e0e5ec, #404b5c);
+	color: light-dark(#536075, #ced6e2);
+	box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .device-access .device-access-switch span::before {
 	content: "";
-	width: .87rem;
-	height: .87rem;
+	width: 1rem;
+	height: 1rem;
 	border-radius: 50%;
-	background: var(--da-bg);
+	background: currentColor;
+}
+
+.device-access .device-access-switch span::after {
+	content: "";
+	width: .5rem;
+	border-bottom: 2px solid;
+	margin-inline: .3rem;
 }
 
 .device-access .device-access-switch input:checked + span {
-	justify-content: flex-end;
-	background: var(--da-accent);
+	flex-direction: row-reverse;
+	background: light-dark(#08794e, #098557);
+	color: white;
+	box-shadow: none;
+}
+
+.device-access .device-access-switch input:checked + span::after {
+	height: .32rem;
+	border-inline-start: 2px solid;
+	transform: translateY(-.07rem) rotate(-45deg);
 }
 
 .device-access .device-access-switch input:focus-visible + span {
@@ -405,22 +420,20 @@
 }
 
 .device-access .device-access-about {
-	display: grid;
-	gap: .4rem;
-	margin-bottom: 1rem;
-}
-
-.device-access .device-access-about p {
-	margin: 0;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: .25rem .75rem;
+	margin: 0 0 1rem;
 	line-height: 1.5;
 }
 
-.device-access .device-access-about strong {
-	font-size: .875rem;
-	font-weight: 650;
+.device-access .device-access-about a {
+	color: var(--da-accent);
+	white-space: nowrap;
 }
 
-.device-access :is(.device-access-settings p, .device-access-about p, #device-access-manual-status, .device-access-note, .device-access-count) {
+.device-access :is(.device-access-settings p, .device-access-about, #device-access-manual-status, .device-access-note, .device-access-count) {
 	color: var(--da-muted);
 	font-size: .875rem;
 }
@@ -602,6 +615,11 @@
 	overflow-wrap: anywhere;
 }
 
+.device-access .device-access-pill:is([data-network="allowed"], [data-network="restricted"]) {
+	background: var(--da-tone);
+	color: var(--da-tint);
+}
+
 .device-access .device-access-list-tools {
 	display: grid;
 	grid-template-columns: minmax(0, 1fr);
@@ -751,7 +769,41 @@
 	gap: .5rem 1rem;
 }
 .device-access .da-traffic-options { margin-inline-start: auto; }
+.device-access :is(.da-traffic-bar, .da-device-actions) [hidden] { display: none; }
+.device-access .da-totals-group { display: grid; gap: .25rem; }
+.device-access .da-traffic-totals { color: var(--da-muted); font-size: .83rem; }
 .device-access .da-traffic-totals strong { font-size: 1rem; min-width: 8em; }
+.device-access .da-device-title {
+	display: flex;
+	align-items: center;
+	justify-content: flex-start;
+}
+.device-access .da-device-title > span { min-width: 0; text-align: left; }
+.device-access button.da-star {
+	appearance: none;
+	display: grid;
+	place-items: center;
+	flex: none;
+	width: var(--da-star-width);
+	height: 1.75rem;
+	min-width: 0;
+	min-height: 0;
+	padding: 0;
+	margin: 0;
+	border: 0;
+	border-radius: .4rem;
+	box-shadow: none;
+	background: transparent;
+	color: var(--da-muted);
+	cursor: pointer;
+}
+.device-access .da-star svg { display: block; width: 1rem; height: 1rem; }
+.device-access .da-star:hover { background: light-dark(#ffeec7, #4a3b20); }
+.device-access .da-star[aria-pressed="true"] svg {
+	color: light-dark(#aa6905, #ffca61);
+	fill: light-dark(#ffbe3f, #ffca61);
+}
+.device-access .da-pinned { --da-pin-bg: light-dark(#fff9ec, #302d26); }
 .device-access .da-rate {
 	display: block;
 	white-space: nowrap;
@@ -764,26 +816,64 @@
 .device-access .table .td.da-traffic { font-size: .8rem; line-height: 1.55; }
 @container device-access (width > 1120px) {
 	.device-access .table:has(.da-speed-column) :is(.th, .td) { padding-inline: .25rem; }
-	.device-access .table .th.da-speed-column { width: 6.7rem; }
+	.device-access .table .th.da-speed-column { width: 6.25rem; }
+	.device-access .table:has(.da-speed-column) [data-column="presence"] { width: 5.5rem; }
+	.device-access .table:has(.da-speed-column) [data-column="connectionLabel"] { width: 6rem; }
+	.device-access .table:has(.da-speed-column) [data-column="source"] { width: 6rem; }
+	.device-access .table:has(.da-speed-column) [data-column="network"] { width: 7rem; }
 	.device-access .table:has(.da-speed-column) [data-column="ip"] { width: 8.25rem; }
 	.device-access .table:has(.da-speed-column) [data-column="mac"] { width: 9.25rem; }
 	.device-access .table:has(.da-speed-column) .device-access-address { font-size: .76rem; }
-	.device-access .table:has(.da-speed-column) .device-access-operations { width: 13rem; }
-	.device-access .table:has(.da-speed-column) .device-access-membership { width: 3rem; }
+	.device-access .table:has(.da-speed-column) .device-access-operations { width: 13.25rem; }
 }
-.device-access .da-traffic-message { color: var(--da-muted); font-size: .82rem; }
-.device-access .da-traffic-message:empty { display: none; }
+.device-access .da-list-heading {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	align-items: center;
+	gap: .75rem;
+}
+.device-access .da-traffic-message {
+	color: var(--da-muted);
+	font-size: .82rem;
+	line-height: 1.3;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
 @container device-access (width <= 1120px) {
 	.device-access .table .device-access-device .td.da-traffic {
-		grid-area: traffic;
 		display: flex;
 		flex-wrap: wrap;
-		gap: .25rem 1.2rem;
+		gap: .25rem .8rem;
 	}
 }
 @container device-access (width <= 740px) {
-	.device-access .da-traffic-options { margin-inline-start: 0; }
-	.device-access .da-traffic-totals { width: 100%; }
+	.device-access .da-traffic-options { margin-inline-start: 0; gap: .5rem; }
+	.device-access .da-totals-group { width: 100%; order: 1; }
+	.device-access .da-traffic-totals { display: grid; grid-template-columns: auto repeat(2, 1fr); gap: .4rem; }
+	.device-access .da-traffic-totals strong { min-width: 0; font-size: .875rem; }
+}
+@container device-access (width <= 440px) {
+	.device-access .da-traffic-message { font-size: .75rem; }
+	.device-access .da-device-actions { gap: .35rem; }
+	.device-access .da-device-actions button.device-access-control {
+		font-size: .8rem;
+		gap: .25rem;
+		padding-inline: .35rem;
+	}
+	.device-access .da-device-actions .preview-batch-toggle { min-width: 7rem; width: auto; }
+	.device-access .da-traffic-options { width: 100%; }
+	.device-access .da-traffic-options .device-access-select { flex: auto; }
+	.device-access :is(.da-traffic-options, .da-device-actions) select { padding-inline: .4rem 1.3rem; font-size: .8rem; }
+	.device-access .da-traffic-totals { font-size: .75rem; }
+	.device-access .da-traffic-totals strong { font-size: .8rem; }
+	.device-access .da-traffic-totals .da-direction { display: none; }
+}
+@container device-access (width <= 360px) {
+	.device-access .da-device-actions { gap: .25rem; }
+	.device-access .da-device-actions svg { display: none; }
+	.device-access .da-device-actions button.device-access-control { font-size: .75rem; padding-inline: .25rem; }
+	.device-access .da-device-actions .preview-batch-toggle { min-width: 5.25rem; }
 }
 
 .device-access .device-access-table-scroll {
@@ -856,6 +946,11 @@
 }
 
 .device-access .device-access-sort span { font-size: .75em; }
+.device-access .table :is(.th[data-column="name"], .td.device-access-name) {
+	--da-star-width: 1.8rem;
+	text-align: left;
+}
+.device-access .table [data-column="name"] .device-access-sort { margin-inline-start: var(--da-star-width); }
 .device-access .device-access-name { font-weight: 600; }
 .device-access .preview-dhcp-name { display: block; color: var(--da-muted); font-size: inherit; font-weight: 400; }
 .device-access .table :is(.device-access-name, .device-access-connection) { overflow-wrap: anywhere; }
@@ -886,15 +981,11 @@
 	user-select: all;
 }
 .device-access .device-access-mobile-label { display: none; }
-.device-access .device-access-sources {
-	display: flex;
-	flex-wrap: wrap;
-	justify-content: center;
-	gap: .1rem .7rem;
+.device-access .da-source-label {
+	white-space: nowrap;
 	color: var(--da-muted);
 	font-size: .8rem;
 }
-.device-access .device-access-sources > span { white-space: nowrap; }
 .device-access .device-access-address {
 	font-family: ui-monospace, Consolas, monospace;
 	font-variant-numeric: tabular-nums;
@@ -925,13 +1016,17 @@
 	.device-access .table { table-layout: fixed; }
 	.device-access .table .tr :is(.td, .th).device-access-operations { padding-inline: .5rem; }
 	.device-access .table .tr:nth-child(even) .td { background: var(--da-stripe); }
+	.device-access .table .tr.da-pinned .td { background: var(--da-pin-bg); }
+	.device-access .table .tr.da-pinned:has(+ .tr:not(.da-pinned)) .td { border-bottom-color: light-dark(#dfc58c, #78633a); }
 	.device-access .table .tr:hover .td { background: var(--da-hover); }
 	.device-access .table [data-column="presence"] { width: 6rem; }
+	.device-access .table:has(.device-access-membership) [data-column="mac"] { width: 9.25rem; }
+	.device-access .table:has(.device-access-membership) .device-access-address { font-size: .76rem; }
+	.device-access .table .device-access-membership { width: 3rem; }
 	.device-access .table [data-column="connectionLabel"] { width: 10%; }
 	.device-access .table [data-column="mac"] { width: 10.75rem; }
 	.device-access .table [data-column="ip"] { width: max(9.75rem, 14%); }
 	.device-access .table [data-column="source"] { width: 6.75rem; }
-	.device-access .device-access-sources { flex-direction: column; }
 	.device-access .table [data-column="network"] { width: 8.25rem; }
 	.device-access .table .device-access-operations { width: 14rem; }
 	.preview-network-controls { justify-content: center; }
@@ -943,7 +1038,6 @@
 	.device-access .device-access-filter:has(optgroup) .device-access-select { width: 6.5rem; }
 	.device-access .device-access-source-filter .device-access-select { width: 7.5rem; }
 	.device-access .table :is(.th, .td) { padding-inline: .48rem; }
-	.device-access .table .device-access-membership { width: 3rem; }
 	.device-access .table .device-access-address { font-size: .76rem; }
 	.device-access .table [data-column="presence"] { width: 5.5rem; }
 	.device-access .table [data-column="connectionLabel"] { width: 6rem; }
@@ -984,17 +1078,8 @@
 	}
 
 	.device-access .table .tr {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr) auto;
-		grid-template-areas:
-			"name presence"
-			"mac mac"
-			"ip ip"
-			"connection membership"
-			"traffic traffic"
-			"source source"
-			"access access"
-			"operations operations";
+		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: .35rem .7rem;
 		margin-bottom: .55rem;
@@ -1005,6 +1090,9 @@
 	}
 
 	.device-access .table .tr:last-child { margin-bottom: 0; }
+	.device-access .table .tr.da-pinned { background: var(--da-pin-bg); border-color: light-dark(#dfc58c, #78633a); }
+	.device-access button.da-star { width: 2rem; height: 2rem; margin-inline-start: -.5rem; }
+	.device-access .da-star svg { width: 1.15rem; height: 1.15rem; }
 
 	.device-access .table .tr .td,
 	.device-access .table .tr .td:first-child {
@@ -1017,35 +1105,27 @@
 		text-align: start;
 	}
 
-	.device-access .table .device-access-name {
-		grid-area: name;
+	.device-access .table .tr .td:is(.device-access-presence, .device-access-membership,
+		.device-access-connection, .da-traffic) { flex: 0 1 auto; }
+	.device-access .table .tr .td.device-access-name {
+		order: -1;
+		flex: 1 1 0;
 		font-size: 1rem;
 		overflow-wrap: anywhere;
 	}
 
-	.device-access .device-access-presence { grid-area: presence; justify-self: end; }
-	.device-access .device-access-mac { grid-area: mac; }
-	.device-access .device-access-ip { grid-area: ip; }
-	.device-access .table .tr .device-access-ip { display: flex; align-items: baseline; }
-	.device-access .device-access-ip .device-access-mobile-label { flex: none; }
-	.device-access .device-access-connection { grid-area: connection; }
-	.device-access .device-access-membership { grid-area: membership; }
-	.device-access .table .tr .device-access-source {
-		grid-area: source;
+	.device-access .table .tr .td:is(.device-access-address, .device-access-source,
+		.device-access-access, .device-access-operations, .device-access-empty) {
+		flex: 0 0 100%;
+	}
+	.device-access .table .tr .td:is(.device-access-address, .device-access-source) {
 		display: flex;
 		align-items: baseline;
 		gap: .75rem;
 	}
-	.device-access .device-access-source .device-access-mobile-label { flex: none; margin: 0; }
-	.device-access .device-access-sources { justify-content: flex-start; color: var(--da-text); }
-	.device-access .table .tr .device-access-access {
-		display: block;
-		grid-area: access;
-	}
+	.device-access .da-source-label { color: var(--da-text); }
 	.device-access .table .tr .device-access-operations {
-		grid-area: operations;
 		display: flex;
-		flex-wrap: wrap;
 		align-items: center;
 	}
 
@@ -1053,11 +1133,6 @@
 	.device-access .preview-network-summary {
 		justify-content: flex-start;
 		gap: .5rem .75rem;
-	}
-
-	.device-access .device-access-operations .device-access-mobile-label {
-		min-width: 4em;
-		margin: 0;
 	}
 
 	.preview-network-controls {
@@ -1068,29 +1143,26 @@
 	.preview-network-controls .device-access-select { width: 5.6rem; }
 	.preview-network-controls .btn { width: 3.15rem; }
 
-	.device-access .device-access-mobile-label {
+	.device-access .table .device-access-mobile-label {
 		display: inline-block;
-		min-width: 2.3rem;
-		margin-inline-end: .35rem;
+		flex: 0 0 4em;
+		text-align: left;
 		color: var(--da-muted);
 		font: 550 .79rem system-ui, sans-serif;
 	}
 
-	.device-access .device-access-membership .device-access-checkbox {
-		min-height: 2rem;
-	}
-
-	.device-access .device-access-membership .device-access-mobile-label {
-		margin: 0;
-	}
-
-	.device-access .device-access-empty { grid-column: 1 / -1; }
+	.device-access .device-access-membership .device-access-checkbox { min-height: 2rem; }
+	.device-access .device-access-membership .device-access-mobile-label { flex: none; }
 }
 
 @container device-access (600px < width <= 1120px) {
-	.device-access .table .tr {
-		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-		grid-template-areas: "name presence" "mac ip" "connection membership" "traffic source" "access operations";
+	.device-access .table .tr .td.device-access-name { flex-basis: 55%; }
+	.device-access .table .tr .td.device-access-source {
+		flex-basis: 50%;
+		margin-inline-start: auto;
+	}
+	.device-access .table .tr .td:is(.device-access-address, .device-access-access, .device-access-operations) {
+		flex-basis: calc(50% - .35rem);
 	}
 }
 
@@ -1130,6 +1202,9 @@
 	ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 	OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE. -->
 	<template id="preview-icons">
+		<svg id="star" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" aria-hidden="true">
+			<path d="M12 2l3.1 6.4 7 1-5.05 5 1.2 7L12 18.1l-6.25 3.3 1.2-7-5.05-5 7-1Z"/>
+		</svg>
 		<svg id="eraser" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
 			<path d="M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21"/>
 			<path d="m5.082 11.09 8.828 8.828"/>
@@ -1179,6 +1254,7 @@ const getTraffic = rpc.declare({ object: 'device_access', method: 'traffic', rej
 const setTraffic = rpc.declare({ object: 'device_access', method: 'set_traffic', params: ['enabled'], reject: true });
 const trafficIntervals = [1, 2, 3, 5];
 const trafficSorts = { down: '下载优先', up: '上传优先', combined: '总速优先' };
+const followModes = { normal: '正常排序', pinned: '关注置顶', only: '只看关注' };
 
 function formatRate(rate) {
 	if (rate == null)
@@ -1252,9 +1328,8 @@ const saveLogSettings = rpc.declare({
 
 const pendingIndicator = 'device-access-pending';
 const pendingLabel = '保存待应用';
-const networkLabels = { default: '默认', allowed: '联网', restricted: '禁网' };
-const ruleChoices = { default: networkLabels.default, whitelist: networkLabels.allowed, blacklist: networkLabels.restricted };
-const networkTones = { restricted: 'restricted', allowed: 'online' };
+const networkLabels = { default: '跟随', allowed: '联网', restricted: '禁网' };
+const ruleChoices = { default: '跟随全局', whitelist: '允许联网', blacklist: '禁止联网' };
 const policyModes = {
 	allow: { name: '默认允许联网', label: '允许联网' },
 	deny: { name: '默认禁止联网', label: '禁止联网' }
@@ -1269,11 +1344,15 @@ const presenceNames = new Map([
 	['offline', '离线']
 ]);
 
-const sourceLabels = { dhcp: 'DHCP静态表', manual: '手动添加', router: '路由表' };
+const sourceLabels = { dhcp: '静态绑定', manual: '手动登记', router: '自动发现' };
 const tableCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 function macSet(values) {
 	return new Set((values ?? []).map(normalizeMac).filter(Boolean));
+}
+
+function followOrder(macs) {
+	return new Map([...macs].map((mac, index) => [mac, index]));
 }
 
 function policyMode(policy) {
@@ -1453,16 +1532,13 @@ function addressList(addresses) {
 function deviceRows({ leases, hosts, connections, online, addresses: neighbors }, listed) {
 	const devices = new Map();
 	const bindingsByDuid = new Map();
-	function getDevice(value, discovered = false) {
+	function getDevice(value) {
 		const mac = normalizeMac(value);
 		if (!mac)
 			return null;
 		if (!devices.has(mac))
 			devices.set(mac, { mac, bindingName: '', leaseName: '', addresses: new Set(), bound: false });
-		const device = devices.get(mac);
-		if (discovered)
-			device.discovered = true;
-		return device;
+		return devices.get(mac);
 	}
 
 	function applyBinding(device, host) {
@@ -1500,7 +1576,7 @@ function deviceRows({ leases, hosts, connections, online, addresses: neighbors }
 			const neighborMacs = new Set(addresses.map(ip => normalizeMac(neighbors[ip.split('/')[0]])).filter(Boolean));
 			const mac = normalizeMac(lease.macaddr) || (boundMacs.size === 1 ? [...boundMacs][0] : null) ||
 				(neighborMacs.size === 1 ? [...neighborMacs][0] : null);
-			const device = getDevice(mac, true);
+			const device = getDevice(mac);
 			if (!device)
 				continue;
 			for (const { host, macs } of bindings) {
@@ -1516,7 +1592,7 @@ function deviceRows({ leases, hosts, connections, online, addresses: neighbors }
 	}
 
 	for (const [ip, mac] of Object.entries(neighbors)) {
-		const device = getDevice(mac, true);
+		const device = getDevice(mac);
 		if (!device)
 			continue;
 		if (![...device.addresses].some(address => address.split('/')[0] === ip))
@@ -1527,11 +1603,11 @@ function deviceRows({ leases, hosts, connections, online, addresses: neighbors }
 		getDevice(mac);
 
 	for (const mac of Object.keys(connections))
-		getDevice(mac, true);
+		getDevice(mac);
 
 	for (const [mac, present] of Object.entries(online)) {
 		if (present === true)
-			getDevice(mac, true);
+			getDevice(mac);
 	}
 
 	return [...devices.values()]
@@ -1572,7 +1648,7 @@ return view.extend({
 		return {
 			leases: leaseData,
 			hosts: bindings.status === 'fulfilled' ? uci.sections('dhcp', 'host') : [],
-			...(connections.value ?? { connections: {}, online: {}, ssids: {}, addresses: {} }),
+			...(connections.value ?? { connections: {}, online: {}, ssids: {}, addresses: {}, lastConnections: {}, lastSsids: {} }),
 			connectionError: connections.status === 'rejected',
 			leaseError: !hasLeases,
 			bindingError: bindings.status === 'rejected'
@@ -1582,8 +1658,9 @@ return view.extend({
 	async readConnections() {
 		const data = checkReply(await getConnections());
 		return {
-			connections: data.connections ?? {}, online: data.online ?? {}, ssids: data.ssids ?? {},
-			addresses: data.addresses ?? {}
+			connections: data.connections ?? {}, online: data.online ?? {},
+			ssids: data.ssids ?? {}, addresses: data.addresses ?? {},
+			lastConnections: data.last_connections ?? {}, lastSsids: data.last_ssids ?? {}
 		};
 	},
 
@@ -1601,6 +1678,9 @@ return view.extend({
 		this.sourceFilter = '';
 		this.sortKey = null;
 		this.sortDirection = 1;
+		this.followed = followOrder(macSet((storedPreference('followed') || '').split(',')));
+		const mode = storedPreference('follow-mode');
+		this.followMode = this.followed.size && Object.hasOwn(followModes, mode) ? mode : 'normal';
 		const interval = Number(storedPreference('traffic-interval'));
 		this.trafficInterval = trafficIntervals.includes(interval) ? interval : 2;
 		this.trafficEnabled = state.traffic_enabled === true;
@@ -1632,7 +1712,7 @@ return view.extend({
 		document.addEventListener('visibilitychange', onVisibilityChange);
 		this.scheduleTraffic(0);
 		return E('div', { class: 'device-access' }, [
-			E('link', { rel: 'stylesheet', href: L.resource('device-access.css') }),
+			E('link', { rel: 'stylesheet', href: `${L.resource('device-access.css')}?v=${encodeURIComponent(state.installed_version || '')}` }),
 			E('h2', { class: 'device-access-title' }, '联网控制'),
 			this.content,
 			this.renderLogs()
@@ -1977,10 +2057,11 @@ return view.extend({
 		this.batchToolbar.hidden = !this.batchActive;
 		this.selectAllButton.disabled = !writable || visible === this.rowCheckboxes.size;
 		this.clearAllButton.disabled = !writable || !total;
-		for (const button of this.batchRuleButtons) {
-			button.textContent = this.ruleLabel(button.dataset.rule);
+		const selected = [...this.batchSelection];
+		this.followButton.disabled = !writable || !selected.some(mac => !this.followed.has(mac));
+		this.unfollowButton.disabled = !writable || !selected.some(mac => this.followed.has(mac));
+		for (const button of this.batchRuleButtons)
 			button.disabled = !writable || !total;
-		}
 		this.selectionCount.textContent = visible < total
 			? `已选 ${total} 台（${total - visible} 台未显示）` : `已选 ${total} 台`;
 	},
@@ -2004,15 +2085,8 @@ return view.extend({
 		this.drawTable();
 	},
 
-	ruleLabel(action) {
-		if (action !== 'default')
-			return ruleChoices[action];
-		const effective = this.mode === 'deny' ? networkLabels.restricted : networkLabels.allowed;
-		return `${networkLabels.default}（${effective}）`;
-	},
-
 	ruleOptions() {
-		return Object.keys(ruleChoices).map(value => E('option', { value }, this.ruleLabel(value)));
+		return Object.entries(ruleChoices).map(([value, label]) => E('option', { value }, label));
 	},
 
 	setDeviceRule(mac, action) {
@@ -2135,8 +2209,11 @@ return view.extend({
 			if (!editing && this.batchActive)
 				this.batchSelection.add(mac);
 			this.draw();
-			if (!editing && !this.table.querySelector(`[data-device-mac="${mac}"]`))
+			if (!editing && !this.table.querySelector(`[data-device-mac="${mac}"]`)) {
+				if (this.followMode === 'only' && !this.followed.has(mac))
+					this.setFollowMode('pinned');
 				this.clearDeviceFilters();
+			}
 			this.focusDeviceEditor(mac);
 		};
 		const form = E('form', { class: 'device-access-modal-settings preview-policy-editor', novalidate: '', submit }, [
@@ -2155,19 +2232,20 @@ return view.extend({
 		ui.showModal(editing ? '编辑设备' : '添加设备', [form]);
 	},
 
-	sourceCell({ sources }) {
+	sourceCell({ source }) {
 		return E('td', { class: 'td device-access-source' }, [
-			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '记录来源'),
-			E('span', { class: 'device-access-sources' }, sources.map(key => E('span', sourceLabels[key])))
+			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '设备来源'),
+			E('span', { class: 'da-source-label' }, sourceLabels[source])
 		]);
 	},
 
-	networkCell({ effective, rule }) {
+	networkCell({ effective, network }) {
+		const label = networkLabels[effective];
 		return E('td', { class: 'td device-access-access' }, E('div', { class: 'preview-network-summary' }, [
 			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '联网状态'),
 			E('span', {
-				class: 'device-access-pill preview-network-current', 'data-tone': networkTones[effective]
-			}, this.ruleLabel(rule || 'default'))
+				class: 'device-access-pill preview-network-current', 'data-tone': effective, 'data-network': network
+			}, network === 'default' ? `${networkLabels.default}（${label}）` : label)
 		]));
 	},
 
@@ -2218,6 +2296,60 @@ return view.extend({
 		}, '删除');
 	},
 
+	setFollowed(macs, follow) {
+		const next = new Set(this.followed.keys());
+		for (const mac of macs) {
+			if (follow)
+				next.add(mac);
+			else
+				next.delete(mac);
+		}
+		const mode = !next.size ? 'normal' : this.followed.size ? this.followMode : 'pinned';
+		this.followed = followOrder(next);
+		storePreference('followed', [...next].join(','));
+		this.setFollowMode(mode);
+	},
+
+	setFollowMode(mode) {
+		this.followMode = mode;
+		storePreference('follow-mode', mode);
+		this.updateFollowMenu();
+	},
+
+	updateFollowMenu() {
+		const count = this.followed.size;
+		this.followMenu.hidden = !count;
+		this.followSelect.replaceChildren(...Object.entries(followModes).map(([value, label]) =>
+			E('option', { value }, `${label} (${count})`)));
+		this.followSelect.value = this.followMode;
+	},
+
+	pinRank(mac) {
+		return this.followMode === 'pinned' ? this.followed.get(mac) ?? this.followed.size : 0;
+	},
+
+	deviceTitle(device) {
+		const { mac, name, secondaryName } = device;
+		const followed = this.followed.has(mac);
+		const action = followed ? '取消关注' : '关注';
+		return E('span', { class: 'da-device-title' }, [
+			E('button', {
+				type: 'button', class: 'da-star', title: action, 'data-follow-mac': mac,
+				'aria-label': `${action} ${name || mac}`, 'aria-pressed': String(followed),
+				disabled: this.working ? '' : null,
+				click: event => {
+					this.setFollowed([mac], !followed);
+					this.drawTable();
+					if (!event.detail) {
+						const star = this.table.querySelector(`[data-device-mac="${mac}"] .da-star`);
+						(star || this.followSelect).focus();
+					}
+				}
+			}, toolbarIcon('star')),
+			E('span', [name || '—', ...(secondaryName ? [E('span', { class: 'preview-dhcp-name' }, `(${secondaryName})`)] : [])])
+		]);
+	},
+
 	setTrafficEnabled(enabled) {
 		this.trafficEnabled = enabled;
 		this.trafficSample = this.rates = null;
@@ -2261,37 +2393,54 @@ return view.extend({
 				...Object.entries(trafficSorts).map(([key, label]) => E('option', { value: key }, label))]);
 			sort.value = trafficSorts[this.sortKey] ? this.sortKey : '';
 			sort.disabled = interval.disabled = this.working;
-			this.totalRates = [E('strong', { class: 'da-rate' }), E('strong', { class: 'da-rate' })];
-			controls.push(E('div', { class: 'da-traffic-totals', 'aria-label': '所有设备合计' }, this.totalRates),
-				E('div', { class: 'da-traffic-options' }, [selectControl(interval), selectControl(sort)]));
+			const totals = label => E('div', { class: 'da-traffic-totals', 'aria-label': label }, [
+				label, ...['下载', '上传'].map((title, index) => E('strong', { class: 'da-rate', title }, [
+					index ? '↑ ' : '↓ ', E('span', { class: 'da-direction' }, `${title} `), E('span')
+				]))
+			]);
+			this.totalRates = totals('全部合计');
+			this.followRates = totals('关注合计');
+			controls.push(E('div', { class: 'da-totals-group' }, [this.totalRates, this.followRates]));
+			controls.push(E('div', { class: 'da-traffic-options' }, [selectControl(interval), selectControl(sort)]));
 		}
-		this.trafficNotice = E('div', { class: 'da-traffic-message', role: 'status' });
-		return [E('div', { class: 'da-traffic-bar' }, controls), this.trafficNotice];
+		return E('div', { class: 'da-traffic-bar' }, controls);
 	},
 
 	updateRates() {
 		if (!this.trafficEnabled)
 			return;
 		const total = { down: 0, up: 0 };
+		const followed = { down: 0, up: 0 };
 		const display = (nodes, rate, summary) => {
 			for (const [index, direction] of ['down', 'up'].entries()) {
 				const value = rate?.[direction];
-				const label = index ? (summary ? '↑ 上传 ' : '↑ ') : (summary ? '↓ 下载 ' : '↓ ');
-				nodes[index].textContent = label + formatRate(value);
+				if (summary)
+					nodes[index].lastElementChild.textContent = formatRate(value);
+				else
+					nodes[index].textContent = (index ? '↑ ' : '↓ ') + formatRate(value);
 				nodes[index].dataset.active = value ? direction : '';
 			}
 		};
-		for (const rate of this.rates?.values() ?? []) {
+		for (const [mac, rate] of this.rates ?? []) {
 			total.down += rate.down;
 			total.up += rate.up;
+			if (this.followed.has(mac)) {
+				followed.down += rate.down;
+				followed.up += rate.up;
+			}
 		}
-		display(this.totalRates, this.rates && total, true);
+		display(this.totalRates.children, this.rates && total, true);
+		this.followRates.hidden = this.followMode !== 'only';
+		if (!this.followRates.hidden)
+			display(this.followRates.children, this.rates && followed, true);
 		for (const [mac, nodes] of this.rateCells) {
 			const rate = this.rates?.get(mac);
 			const active = rate?.down || rate?.up || this.devices.online[mac] || this.devices.connections[mac] === 'wireless';
 			display(nodes, this.rates && active ? rate ?? { down: 0, up: 0 } : null, false);
 		}
-		this.trafficNotice.textContent = this.trafficMessage || (this.rates ? '' : '正在采样…');
+		const message = this.trafficMessage || (this.rates ? '' : '正在采样…');
+		if (this.trafficNotice.textContent !== message)
+			this.trafficNotice.title = this.trafficNotice.textContent = message;
 	},
 
 	scheduleTraffic(delay = this.trafficInterval * 1000) {
@@ -2322,7 +2471,8 @@ return view.extend({
 				this.trafficSample = sample;
 				const unmapped = this.rates && Object.entries(sample.counters).some(([key, [mac, down]]) =>
 					!mac && down > (baseline.counters[key]?.[1] ?? 0));
-				this.trafficMessage = [sample.warning, unmapped && '部分下载地址暂时无法匹配到设备。'].filter(Boolean).join(' ');
+				this.trafficMessage = unmapped && sample.warning ? '流量分载开启，部分下载未匹配'
+					: sample.warning || (unmapped ? '部分下载流量未匹配到设备' : '');
 			}
 			catch (error) {
 				if (this.trafficTimer !== timer)
@@ -2340,7 +2490,8 @@ return view.extend({
 			// Only move rows when the user explicitly requests live ranking.
 			if (this.rates && trafficSorts[this.sortKey] && !this.table.matches(':hover, :focus-within')) {
 				const rows = [...this.table.rows].filter(row => row.dataset.deviceMac);
-				rows.sort((a, b) => this.speed(b.dataset.deviceMac) - this.speed(a.dataset.deviceMac));
+				rows.sort((a, b) => this.pinRank(a.dataset.deviceMac) - this.pinRank(b.dataset.deviceMac) ||
+					this.speed(b.dataset.deviceMac) - this.speed(a.dataset.deviceMac));
 				rows.forEach((row, i) => {
 					const next = this.table.rows[i + 1];
 					if (next !== row)
@@ -2390,8 +2541,9 @@ return view.extend({
 
 	drawTable(changedDevice) {
 		const query = normalizeMac(this.search) || this.search.trim().toLowerCase();
-		const { connections, online, ssids } = this.devices;
-		const filtered = query || this.presenceFilter || this.connectionFilter || this.networkFilter || this.sourceFilter;
+		const { connections, online, ssids, lastConnections, lastSsids } = this.devices;
+		const filtered = this.followMode === 'only' || query || this.presenceFilter || this.connectionFilter ||
+			this.networkFilter || this.sourceFilter;
 		const configured = [...this.manualMacs, ...this.selections.default, ...this.selections.whitelist,
 			...this.selections.blacklist, ...Object.keys(this.records.names)];
 		const listed = configured.filter(mac => !this.records.removed[mac]);
@@ -2399,34 +2551,30 @@ return view.extend({
 		this.devicesByMac = new Map(allDevices.map(device => [device.mac, device]));
 		const defaultNetwork = this.mode === 'deny' ? 'restricted' : 'allowed';
 		const devices = allDevices.map(device => {
-			const connection = connections?.[device.mac] ?? 'unknown';
-			const ssid = ssids[device.mac];
 			const presence = online[device.mac] === true ? 'online' : 'offline';
+			const last = presence === 'offline' ? lastConnections[device.mac] : null;
+			const connection = last ?? connections[device.mac] ?? 'unknown';
+			const ssid = connection === 'wireless' ? (last ? lastSsids : ssids)[device.mac] : '';
 			const active = !this.records.removed[device.mac];
 			const rule = active ? deviceRule(this.selections, device.mac) : '';
 			const network = rule === 'whitelist' ? 'allowed' : rule === 'blacklist' ? 'restricted' : 'default';
 			const manualName = active ? this.records.names[device.mac] : '';
 			const manual = active && (this.manualMacs.has(device.mac) || (!device.bound && Boolean(rule || manualName)));
-			const sources = [];
-			if (device.bound)
-				sources.push('dhcp');
-			if (manual)
-				sources.push('manual');
-			if (device.discovered)
-				sources.push('router');
 			return {
 				...device,
-				manual, manualName, sources,
+				manual, manualName,
+				source: device.bound ? 'dhcp' : manual ? 'manual' : 'router',
 				name: manualName || device.name,
 				secondaryName: manualName ? device.bindingName : '',
 				detectedName: device.name,
 				presence, connection, ssid, rule, network,
 				effective: network === 'default' ? defaultNetwork : network,
 				ip: [...device.addresses].join('、'),
-				connectionLabel: (connection === 'wireless' ? ssid : connectionNames.get(connection)) || '未知'
+				connectionLabel: ssid || connectionNames.get(connection) || '未知'
 			};
 		});
 
+		this.updateConnectionChoices(devices);
 		for (const mac of this.batchSelection) {
 			if (!this.devicesByMac.has(mac))
 				this.batchSelection.delete(mac);
@@ -2437,7 +2585,7 @@ return view.extend({
 			wireless: 0, wired: 0, online: 0, offline: 0, default: 0, allowed: 0, restricted: 0
 		};
 		for (const device of devices) {
-			if (connectionNames.has(device.connection))
+			if (device.presence === 'online' && connectionNames.has(device.connection))
 				counts[device.connection]++;
 			counts[device.presence]++;
 			if (device.network === 'default')
@@ -2448,23 +2596,26 @@ return view.extend({
 			this.statValues[key].textContent = String(count);
 
 		const rows = devices.filter(device =>
+			(this.followMode !== 'only' || this.followed.has(device.mac)) &&
 			(!this.presenceFilter || device.presence === this.presenceFilter) &&
 			(!this.networkFilter || device.network === this.networkFilter) &&
-			(!this.sourceFilter || device.sources.includes(this.sourceFilter)) &&
+			(!this.sourceFilter || device.source === this.sourceFilter) &&
 			(!this.connectionFilter || device.connection === this.connectionFilter ||
-				(this.connectionFilter === 'unknown' && device.connection === 'wireless' && !device.ssid) ||
 				(device.connection === 'wireless' && device.ssid && `ssid:${device.ssid}` === this.connectionFilter)) &&
 			[device.name, device.secondaryName, device.mac, device.ssid, ...device.addresses].join(' ').toLowerCase().includes(query));
 
-		if (this.sortKey) {
+		if (this.sortKey || this.followMode === 'pinned') {
 			const { sortKey, sortDirection } = this;
 			const networkOrder = { restricted: 0, default: 1, allowed: 2 };
 			const sourceOrder = Object.keys(sourceLabels);
 			rows.sort((a, b) => {
+				const rank = this.pinRank(a.mac) - this.pinRank(b.mac);
+				if (rank || !sortKey)
+					return rank;
 				if (trafficSorts[sortKey])
 					return sortDirection * (this.speed(a.mac) - this.speed(b.mac));
 				if (sortKey === 'source')
-					return sortDirection * (sourceOrder.indexOf(a.sources[0]) - sourceOrder.indexOf(b.sources[0]));
+					return sortDirection * (sourceOrder.indexOf(a.source) - sourceOrder.indexOf(b.source));
 				if (sortKey === 'network')
 					return sortDirection * (networkOrder[a.network] - networkOrder[b.network]) ||
 						tableCollator.compare(a.name, b.name);
@@ -2500,7 +2651,7 @@ return view.extend({
 					['ip', 'IP 地址'], ['connectionLabel', '连接方式']
 				].map(([key, title]) => this.sortHeader(key, title)),
 				...(this.trafficEnabled ? [E('th', { class: 'th da-speed-column', scope: 'col' }, '实时网速')] : []),
-				this.sortHeader('source', '记录来源'),
+				this.sortHeader('source', '设备来源'),
 				this.sortHeader('network', '联网状态'),
 				E('th', { class: 'th device-access-operations', scope: 'col' }, '操作')
 			]),
@@ -2526,14 +2677,12 @@ return view.extend({
 				const { presence, connection } = device;
 				if (this.trafficEnabled)
 					this.rateCells.set(device.mac, ['下载', '上传'].map(title => E('span', { class: 'da-rate', title })));
-				return E('tr', { class: 'tr device-access-device', 'data-device-mac': device.mac }, [
+				const pinned = this.followMode === 'pinned' && this.followed.has(device.mac);
+				return E('tr', { class: `tr device-access-device${pinned ? ' da-pinned' : ''}`, 'data-device-mac': device.mac }, [
 					...cells,
 					E('td', { class: 'td device-access-presence' },
 						E('span', { class: 'device-access-pill', 'data-tone': presence }, presenceNames.get(presence))),
-					E('td', { class: 'td device-access-name' }, [
-						device.name || '—',
-						...(device.secondaryName ? [E('span', { class: 'preview-dhcp-name' }, `(${device.secondaryName})`)] : [])
-					]),
+					E('td', { class: 'td device-access-name' }, this.deviceTitle(device)),
 					E('td', { class: 'td device-access-address device-access-mac' }, [
 						E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, 'MAC'), device.mac
 					]),
@@ -2548,7 +2697,7 @@ return view.extend({
 							: null
 					}, E('span', {
 						class: 'device-access-pill',
-						'data-tone': connection === 'wireless' && !device.ssid ? 'unknown' : connection
+						'data-tone': connection
 					}, [device.connectionLabel])),
 					...(this.trafficEnabled ? [E('td', { class: 'td da-traffic' }, this.rateCells.get(device.mac))] : []),
 					this.sourceCell(device), this.networkCell(device), this.operationCell(device)
@@ -2564,8 +2713,8 @@ return view.extend({
 		this.updateActions();
 	},
 
-	updateConnectionChoices() {
-		const names = new Set(Object.values(this.devices.ssids).filter(Boolean));
+	updateConnectionChoices(devices) {
+		const names = new Set(devices.map(device => device.ssid).filter(Boolean));
 		if (this.connectionFilter.startsWith('ssid:'))
 			names.add(this.connectionFilter.slice(5));
 		dom.content(this.connectionChoices, [...names].sort(tableCollator.compare)
@@ -2577,12 +2726,11 @@ return view.extend({
 		const focused = document.activeElement;
 		const focusedMac = [...this.rowCheckboxes].find(([, input]) => input === focused)?.[0];
 		const sortKey = focused?.dataset?.sortKey;
-		const controlKey = focused?.dataset?.policyMac ? 'policy' : 'rule';
-		const controlMac = focused?.dataset?.policyMac ?? focused?.dataset?.ruleMac;
+		const controlKey = focused?.dataset?.followMac ? 'follow' : focused?.dataset?.policyMac ? 'policy' : 'rule';
+		const controlMac = focused?.dataset?.followMac ?? focused?.dataset?.policyMac ?? focused?.dataset?.ruleMac;
 		this.leaseError.hidden = !this.devices.leaseError;
 		this.bindingError.hidden = !this.devices.bindingError;
 		this.connectionError.hidden = !this.devices.connectionError;
-		this.updateConnectionChoices();
 		this.drawTable();
 		if (focusedMac)
 			this.rowCheckboxes.get(focusedMac)?.focus({ preventScroll: true });
@@ -2654,17 +2802,16 @@ return view.extend({
 			E('option', { value: 'unknown' }, '未知'),
 			this.connectionChoices
 		]);
-		this.updateConnectionChoices();
 		connectionSelect.disabled = this.working;
 		const sourceSelect = E('select', {
-			'aria-label': '记录来源',
+			'aria-label': '设备来源',
 			class: 'cbi-input-select device-access-control',
 			change: event => {
 				this.sourceFilter = event.target.value;
 				this.drawTable();
 			}
 		}, [
-			E('option', { value: '' }, '全部'),
+			E('option', { value: '' }, '全部来源'),
 			...Object.entries(sourceLabels).map(([value, label]) => E('option', { value }, label))
 		]);
 		sourceSelect.value = this.sourceFilter;
@@ -2712,6 +2859,17 @@ return view.extend({
 			click: () => this.showDevicePolicy()
 		}, [toolbarIcon('circle-plus'), '添加设备']);
 		addButton.disabled = this.working || this.readonly || !manualSupported;
+		this.followSelect = E('select', {
+			class: 'cbi-input-select device-access-control', 'aria-label': '关注设备显示方式',
+			disabled: this.working ? '' : null,
+			change: event => {
+				this.setFollowMode(event.target.value);
+				this.drawTable();
+			}
+		});
+		this.followMenu = selectControl(this.followSelect);
+		this.updateFollowMenu();
+		this.trafficNotice = E('span', { class: 'da-traffic-message', role: 'status' });
 		const refresh = this.refreshButton = E('button', {
 			type: 'button',
 			class: 'btn cbi-button device-access-control',
@@ -2758,7 +2916,7 @@ return view.extend({
 			['wired', '有线接入'],
 			['online', '在线'],
 			['offline', '离线'],
-			['default', '跟随'],
+			['default', networkLabels.default],
 			['allowed', networkLabels.allowed],
 			['restricted', networkLabels.restricted]
 		].map(([key, label]) => {
@@ -2784,21 +2942,36 @@ return view.extend({
 		this.selectionCount = E('span', { role: 'status', class: 'device-access-count' });
 		this.batchButtonLabel = E('span');
 		this.batchButton = E('button', {
-			type: 'button', class: 'btn cbi-button cbi-button-action device-access-control preview-batch-toggle',
+			type: 'button', class: 'btn cbi-button device-access-control preview-batch-toggle',
 			click: () => this.setBatchActive(!this.batchActive)
 		}, [toolbarIcon('list-checks'), this.batchButtonLabel]);
-		this.batchRuleButtons = Object.keys(ruleChoices).map(action => E('button', {
+		this.batchRuleButtons = Object.entries(ruleChoices).map(([action, label]) => E('button', {
 			type: 'button', class: 'btn cbi-button device-access-control', 'data-rule': action,
 			click: () => this.applyBatchRule(action)
-		}));
+		}, label));
+		const followAction = (follow, label) => E('button', {
+			type: 'button', class: 'btn cbi-button device-access-control',
+			click: () => {
+				this.setFollowed(this.batchSelection, follow);
+				this.setBatchActive(false);
+			}
+		}, label);
+		this.followButton = followAction(true, '关注');
+		this.unfollowButton = followAction(false, '取消关注');
 		this.batchToolbar = E('div', { class: 'device-access-toolbar', role: 'group', 'aria-label': '批量操作' }, [
-			this.selectAllButton, this.clearAllButton, this.selectionCount, ...this.batchRuleButtons
+			this.selectAllButton, this.clearAllButton, this.followButton, this.unfollowButton,
+			this.selectionCount, ...this.batchRuleButtons
 		]);
 		this.batchStatus = E('span', { role: 'status', class: 'device-access-note' });
 
 		dom.content(this.content, [
-			E('div', { class: 'device-access-about' }, [
-				E('p', '控制 LAN 设备上网。受限设备仍可获取地址，并通过路由器地址访问 LuCI。')
+			E('p', { class: 'device-access-about' }, [
+				E('span', '管理设备上网权限，查看实时网速。'),
+				E('a', {
+					href: 'https://github.com/jw10126121/luci-app-lin-device-access',
+					target: '_blank', rel: 'noopener noreferrer',
+					'aria-label': '在新标签页打开 GitHub 项目主页'
+				}, 'GitHub ↗')
 			]),
 			E('section', { class: 'device-access-panel device-access-settings', 'aria-labelledby': 'device-access-settings' }, [
 				E('div', { class: 'device-access-settings-heading' }, [
@@ -2832,15 +3005,17 @@ return view.extend({
 			deviceStats,
 			E('section', { class: 'device-access-panel', 'aria-labelledby': 'device-access-list' }, [
 				E('div', { class: 'device-access-list-tools' }, [
-					E('h3', { id: 'device-access-list' }, '设备列表'),
-					...this.trafficBar(),
+					E('div', { class: 'da-list-heading' }, [
+						E('h3', { id: 'device-access-list' }, '设备列表'), this.trafficNotice
+					]),
+					this.trafficBar(),
 					E('div', { class: 'device-access-toolbar device-access-filters' }, [
 						search,
 						E('label', { class: 'device-access-filter' }, ['在线状态', selectControl(presenceSelect)]),
 						E('label', { class: 'device-access-filter' }, ['连接方式', selectControl(connectionSelect)]),
-						E('label', { class: 'device-access-filter device-access-source-filter' }, ['记录来源', selectControl(sourceSelect)]),
+						E('label', { class: 'device-access-filter device-access-source-filter' }, ['设备来源', selectControl(sourceSelect)]),
 						E('label', { class: 'device-access-filter', for: networkSelect.id }, ['联网状态', selectControl(networkSelect)]),
-						compactSort('source', '记录来源排序', 'DHCP优先', '路由表优先'),
+						compactSort('source', '设备来源排序', '静态绑定优先', '自动发现优先'),
 						compactSort('network', '联网状态排序', '禁网优先', '联网优先'),
 						E('button', {
 							type: 'button', class: 'btn cbi-button device-access-control',
@@ -2848,7 +3023,7 @@ return view.extend({
 						}, '清除筛选')
 					]),
 					E('div', { class: 'device-access-toolbar preview-list-actions' }, [
-						E('div', { class: 'device-access-toolbar' }, [this.batchButton, addButton]),
+						E('div', { class: 'device-access-toolbar da-device-actions' }, [this.batchButton, addButton, this.followMenu]),
 						E('div', { class: 'device-access-toolbar preview-refresh-actions' }, [
 							refresh, refreshSwitch(autoRefresh, '自动刷新连接状态')
 						])
@@ -3047,6 +3222,7 @@ return view.extend({
 			dhcp_leases: [
 				{ macaddr: mac.phone, hostname: '示例手机', ipaddr: '192.0.2.35', expires: false },
 				{ macaddr: mac.tablet, hostname: '示例平板', ipaddr: '192.0.2.70', expires: 24838 },
+				{ macaddr: mac.speaker, hostname: '示例音箱', ipaddr: '192.0.2.81', expires: 1800 },
 				{ macaddr: mac.tv, hostname: '示例客厅电视', ipaddr: '192.0.2.90', expires: 9847 },
 				{ macaddr: mac.printer, hostname: '示例打印机', ipaddr: '192.0.2.51', expires: 24838 }
 			],
@@ -3100,8 +3276,8 @@ return view.extend({
 		let job = null;
 		let app;
 		const installedVersionKey = 'device-access.preview-version';
-		const installedVersion = () => localStorage.getItem(installedVersionKey) || '1.0.0-r15';
-		const latestVersion = '1.0.0-r16';
+		const installedVersion = () => localStorage.getItem(installedVersionKey) || '1.0.0-r23';
+		const latestVersion = '1.0.0-r23';
 		let connectionsRead = 0;
 		const now = () => Math.floor(Date.now() / 1000);
 		const logKey = 'device-access.preview-logs';
@@ -3196,7 +3372,9 @@ return view.extend({
 						[mac.desktop]: 'wired', [mac.phone]: 'wireless', [mac.tablet]: 'wireless',
 						[mac.tv]: 'wired', [mac.printer]: 'wired', ...(speakerOnline ? { [mac.speaker]: 'wireless' } : {})
 					},
-					ssids: { [mac.phone]: 'Demo-5G', [mac.tablet]: 'Demo-5G', [mac.speaker]: 'Demo-IoT' },
+					ssids: { [mac.phone]: 'Demo-5G', [mac.tablet]: 'Demo-5G', ...(speakerOnline ? { [mac.speaker]: 'Demo-IoT' } : {}) },
+					last_connections: { [mac.tv]: 'wired', ...(speakerOnline ? {} : { [mac.speaker]: 'wireless' }) },
+					last_ssids: speakerOnline ? {} : { [mac.speaker]: 'Demo-IoT' },
 					online: { [mac.desktop]: true, [mac.phone]: true, [mac.tablet]: true, [mac.printer]: true, [mac.speaker]: speakerOnline },
 					addresses: {
 						'192.0.2.21': mac.desktop, '192.0.2.35': mac.phone, '192.0.2.70': mac.tablet,

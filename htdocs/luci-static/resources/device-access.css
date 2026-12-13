@@ -186,9 +186,6 @@
 .da-network-summary {
 	display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: .25rem .4rem;
 }
-.device-access .da-network-summary .device-access-mobile-label {
-	min-width: 0; margin: 0;
-}
 .da-operation-list { margin-block: .7rem 0; padding-inline-start: 1.55rem; }
 .da-operation-list > li { padding: .65rem .25rem; border-bottom: 1px solid var(--da-border); }
 .da-operation-detail { margin: .2rem 0 0; color: var(--da-muted); overflow-wrap: anywhere; }
@@ -403,26 +400,44 @@ dialog.device-access-apply::backdrop { background: #0007; }
 
 .device-access .device-access-switch span {
 	display: inline-flex;
+	flex: none;
 	align-items: center;
-	width: 2.15rem;
-	height: 1.15rem;
-	padding: .14rem;
-	box-sizing: border-box;
+	justify-content: space-between;
+	width: 2.4rem;
+	height: 1.3rem;
+	padding: .15rem;
 	border-radius: 1rem;
-	background: var(--da-muted);
+	background: light-dark(#e0e5ec, #404b5c);
+	color: light-dark(#536075, #ced6e2);
+	box-shadow: inset 0 0 0 1px currentColor;
 }
 
 .device-access .device-access-switch span::before {
 	content: "";
-	width: .87rem;
-	height: .87rem;
+	width: 1rem;
+	height: 1rem;
 	border-radius: 50%;
-	background: var(--da-bg);
+	background: currentColor;
+}
+
+.device-access .device-access-switch span::after {
+	content: "";
+	width: .5rem;
+	border-bottom: 2px solid;
+	margin-inline: .3rem;
 }
 
 .device-access .device-access-switch input:checked + span {
-	justify-content: flex-end;
-	background: var(--da-accent);
+	flex-direction: row-reverse;
+	background: light-dark(#08794e, #098557);
+	color: white;
+	box-shadow: none;
+}
+
+.device-access .device-access-switch input:checked + span::after {
+	height: .32rem;
+	border-inline-start: 2px solid;
+	transform: translateY(-.07rem) rotate(-45deg);
 }
 
 .device-access .device-access-switch input:focus-visible + span {
@@ -440,22 +455,20 @@ dialog.device-access-apply::backdrop { background: #0007; }
 }
 
 .device-access .device-access-about {
-	display: grid;
-	gap: .4rem;
-	margin-bottom: 1rem;
-}
-
-.device-access .device-access-about p {
-	margin: 0;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: .25rem .75rem;
+	margin: 0 0 1rem;
 	line-height: 1.5;
 }
 
-.device-access .device-access-about strong {
-	font-size: .875rem;
-	font-weight: 650;
+.device-access .device-access-about a {
+	color: var(--da-accent);
+	white-space: nowrap;
 }
 
-.device-access :is(.device-access-settings p, .device-access-about p, #device-access-manual-status, .device-access-note, .device-access-count) {
+.device-access :is(.device-access-settings p, .device-access-about, #device-access-manual-status, .device-access-note, .device-access-count) {
 	color: var(--da-muted);
 	font-size: .875rem;
 }
@@ -637,6 +650,11 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	overflow-wrap: anywhere;
 }
 
+.device-access .device-access-pill:is([data-network="allowed"], [data-network="restricted"]) {
+	background: var(--da-tone);
+	color: var(--da-tint);
+}
+
 .device-access .device-access-list-tools {
 	display: grid;
 	grid-template-columns: minmax(0, 1fr);
@@ -786,7 +804,41 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	gap: .5rem 1rem;
 }
 .device-access .da-traffic-options { margin-inline-start: auto; }
+.device-access :is(.da-traffic-bar, .da-device-actions) [hidden] { display: none; }
+.device-access .da-totals-group { display: grid; gap: .25rem; }
+.device-access .da-traffic-totals { color: var(--da-muted); font-size: .83rem; }
 .device-access .da-traffic-totals strong { font-size: 1rem; min-width: 8em; }
+.device-access .da-device-title {
+	display: flex;
+	align-items: center;
+	justify-content: flex-start;
+}
+.device-access .da-device-title > span { min-width: 0; text-align: left; }
+.device-access button.da-star {
+	appearance: none;
+	display: grid;
+	place-items: center;
+	flex: none;
+	width: var(--da-star-width);
+	height: 1.75rem;
+	min-width: 0;
+	min-height: 0;
+	padding: 0;
+	margin: 0;
+	border: 0;
+	border-radius: .4rem;
+	box-shadow: none;
+	background: transparent;
+	color: var(--da-muted);
+	cursor: pointer;
+}
+.device-access .da-star svg { display: block; width: 1rem; height: 1rem; }
+.device-access .da-star:hover { background: light-dark(#ffeec7, #4a3b20); }
+.device-access .da-star[aria-pressed="true"] svg {
+	color: light-dark(#aa6905, #ffca61);
+	fill: light-dark(#ffbe3f, #ffca61);
+}
+.device-access .da-pinned { --da-pin-bg: light-dark(#fff9ec, #302d26); }
 .device-access .da-rate {
 	display: block;
 	white-space: nowrap;
@@ -799,26 +851,64 @@ dialog.device-access-apply::backdrop { background: #0007; }
 .device-access .table .td.da-traffic { font-size: .8rem; line-height: 1.55; }
 @container device-access (width > 1120px) {
 	.device-access .table:has(.da-speed-column) :is(.th, .td) { padding-inline: .25rem; }
-	.device-access .table .th.da-speed-column { width: 6.7rem; }
+	.device-access .table .th.da-speed-column { width: 6.25rem; }
+	.device-access .table:has(.da-speed-column) [data-column="presence"] { width: 5.5rem; }
+	.device-access .table:has(.da-speed-column) [data-column="connectionLabel"] { width: 6rem; }
+	.device-access .table:has(.da-speed-column) [data-column="source"] { width: 6rem; }
+	.device-access .table:has(.da-speed-column) [data-column="network"] { width: 7rem; }
 	.device-access .table:has(.da-speed-column) [data-column="ip"] { width: 8.25rem; }
 	.device-access .table:has(.da-speed-column) [data-column="mac"] { width: 9.25rem; }
 	.device-access .table:has(.da-speed-column) .device-access-address { font-size: .76rem; }
-	.device-access .table:has(.da-speed-column) .device-access-operations { width: 13rem; }
-	.device-access .table:has(.da-speed-column) .device-access-membership { width: 3rem; }
+	.device-access .table:has(.da-speed-column) .device-access-operations { width: 13.25rem; }
 }
-.device-access .da-traffic-message { color: var(--da-muted); font-size: .82rem; }
-.device-access .da-traffic-message:empty { display: none; }
+.device-access .da-list-heading {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	align-items: center;
+	gap: .75rem;
+}
+.device-access .da-traffic-message {
+	color: var(--da-muted);
+	font-size: .82rem;
+	line-height: 1.3;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
 @container device-access (width <= 1120px) {
 	.device-access .table .device-access-device .td.da-traffic {
-		grid-area: traffic;
 		display: flex;
 		flex-wrap: wrap;
-		gap: .25rem 1.2rem;
+		gap: .25rem .8rem;
 	}
 }
 @container device-access (width <= 740px) {
-	.device-access .da-traffic-options { margin-inline-start: 0; }
-	.device-access .da-traffic-totals { width: 100%; }
+	.device-access .da-traffic-options { margin-inline-start: 0; gap: .5rem; }
+	.device-access .da-totals-group { width: 100%; order: 1; }
+	.device-access .da-traffic-totals { display: grid; grid-template-columns: auto repeat(2, 1fr); gap: .4rem; }
+	.device-access .da-traffic-totals strong { min-width: 0; font-size: .875rem; }
+}
+@container device-access (width <= 440px) {
+	.device-access .da-traffic-message { font-size: .75rem; }
+	.device-access .da-device-actions { gap: .35rem; }
+	.device-access .da-device-actions button.device-access-control {
+		font-size: .8rem;
+		gap: .25rem;
+		padding-inline: .35rem;
+	}
+	.device-access .da-device-actions .da-batch-toggle { min-width: 7rem; width: auto; }
+	.device-access .da-traffic-options { width: 100%; }
+	.device-access .da-traffic-options .device-access-select { flex: auto; }
+	.device-access :is(.da-traffic-options, .da-device-actions) select { padding-inline: .4rem 1.3rem; font-size: .8rem; }
+	.device-access .da-traffic-totals { font-size: .75rem; }
+	.device-access .da-traffic-totals strong { font-size: .8rem; }
+	.device-access .da-traffic-totals .da-direction { display: none; }
+}
+@container device-access (width <= 360px) {
+	.device-access .da-device-actions { gap: .25rem; }
+	.device-access .da-device-actions svg { display: none; }
+	.device-access .da-device-actions button.device-access-control { font-size: .75rem; padding-inline: .25rem; }
+	.device-access .da-device-actions .da-batch-toggle { min-width: 5.25rem; }
 }
 
 .device-access .device-access-table-scroll {
@@ -891,6 +981,11 @@ dialog.device-access-apply::backdrop { background: #0007; }
 }
 
 .device-access .device-access-sort span { font-size: .75em; }
+.device-access .table :is(.th[data-column="name"], .td.device-access-name) {
+	--da-star-width: 1.8rem;
+	text-align: left;
+}
+.device-access .table [data-column="name"] .device-access-sort { margin-inline-start: var(--da-star-width); }
 .device-access .device-access-name { font-weight: 600; }
 .device-access .da-dhcp-name { display: block; color: var(--da-muted); font-size: inherit; font-weight: 400; }
 .device-access .table :is(.device-access-name, .device-access-connection) { overflow-wrap: anywhere; }
@@ -921,15 +1016,11 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	user-select: all;
 }
 .device-access .device-access-mobile-label { display: none; }
-.device-access .device-access-sources {
-	display: flex;
-	flex-wrap: wrap;
-	justify-content: center;
-	gap: .1rem .7rem;
+.device-access .da-source-label {
+	white-space: nowrap;
 	color: var(--da-muted);
 	font-size: .8rem;
 }
-.device-access .device-access-sources > span { white-space: nowrap; }
 .device-access .device-access-address {
 	font-family: ui-monospace, Consolas, monospace;
 	font-variant-numeric: tabular-nums;
@@ -960,13 +1051,17 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	.device-access .table { table-layout: fixed; }
 	.device-access .table .tr :is(.td, .th).device-access-operations { padding-inline: .5rem; }
 	.device-access .table .tr:nth-child(even) .td { background: var(--da-stripe); }
+	.device-access .table .tr.da-pinned .td { background: var(--da-pin-bg); }
+	.device-access .table .tr.da-pinned:has(+ .tr:not(.da-pinned)) .td { border-bottom-color: light-dark(#dfc58c, #78633a); }
 	.device-access .table .tr:hover .td { background: var(--da-hover); }
 	.device-access .table [data-column="presence"] { width: 6rem; }
+	.device-access .table:has(.device-access-membership) [data-column="mac"] { width: 9.25rem; }
+	.device-access .table:has(.device-access-membership) .device-access-address { font-size: .76rem; }
+	.device-access .table .device-access-membership { width: 3rem; }
 	.device-access .table [data-column="connectionLabel"] { width: 10%; }
 	.device-access .table [data-column="mac"] { width: 10.75rem; }
 	.device-access .table [data-column="ip"] { width: max(9.75rem, 14%); }
 	.device-access .table [data-column="source"] { width: 6.75rem; }
-	.device-access .device-access-sources { flex-direction: column; }
 	.device-access .table [data-column="network"] { width: 8.25rem; }
 	.device-access .table .device-access-operations { width: 14rem; }
 	.da-network-controls { justify-content: center; }
@@ -978,7 +1073,6 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	.device-access .device-access-filter:has(optgroup) .device-access-select { width: 6.5rem; }
 	.device-access .device-access-source-filter .device-access-select { width: 7.5rem; }
 	.device-access .table :is(.th, .td) { padding-inline: .48rem; }
-	.device-access .table .device-access-membership { width: 3rem; }
 	.device-access .table .device-access-address { font-size: .76rem; }
 	.device-access .table [data-column="presence"] { width: 5.5rem; }
 	.device-access .table [data-column="connectionLabel"] { width: 6rem; }
@@ -1019,17 +1113,8 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	}
 
 	.device-access .table .tr {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr) auto;
-		grid-template-areas:
-			"name presence"
-			"mac mac"
-			"ip ip"
-			"connection membership"
-			"traffic traffic"
-			"source source"
-			"access access"
-			"operations operations";
+		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: .35rem .7rem;
 		margin-bottom: .55rem;
@@ -1040,6 +1125,9 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	}
 
 	.device-access .table .tr:last-child { margin-bottom: 0; }
+	.device-access .table .tr.da-pinned { background: var(--da-pin-bg); border-color: light-dark(#dfc58c, #78633a); }
+	.device-access button.da-star { width: 2rem; height: 2rem; margin-inline-start: -.5rem; }
+	.device-access .da-star svg { width: 1.15rem; height: 1.15rem; }
 
 	.device-access .table .tr .td,
 	.device-access .table .tr .td:first-child {
@@ -1052,35 +1140,27 @@ dialog.device-access-apply::backdrop { background: #0007; }
 		text-align: start;
 	}
 
-	.device-access .table .device-access-name {
-		grid-area: name;
+	.device-access .table .tr .td:is(.device-access-presence, .device-access-membership,
+		.device-access-connection, .da-traffic) { flex: 0 1 auto; }
+	.device-access .table .tr .td.device-access-name {
+		order: -1;
+		flex: 1 1 0;
 		font-size: 1rem;
 		overflow-wrap: anywhere;
 	}
 
-	.device-access .device-access-presence { grid-area: presence; justify-self: end; }
-	.device-access .device-access-mac { grid-area: mac; }
-	.device-access .device-access-ip { grid-area: ip; }
-	.device-access .table .tr .device-access-ip { display: flex; align-items: baseline; }
-	.device-access .device-access-ip .device-access-mobile-label { flex: none; }
-	.device-access .device-access-connection { grid-area: connection; }
-	.device-access .device-access-membership { grid-area: membership; }
-	.device-access .table .tr .device-access-source {
-		grid-area: source;
+	.device-access .table .tr .td:is(.device-access-address, .device-access-source,
+		.device-access-access, .device-access-operations, .device-access-empty) {
+		flex: 0 0 100%;
+	}
+	.device-access .table .tr .td:is(.device-access-address, .device-access-source) {
 		display: flex;
 		align-items: baseline;
 		gap: .75rem;
 	}
-	.device-access .device-access-source .device-access-mobile-label { flex: none; margin: 0; }
-	.device-access .device-access-sources { justify-content: flex-start; color: var(--da-text); }
-	.device-access .table .tr .device-access-access {
-		display: block;
-		grid-area: access;
-	}
+	.device-access .da-source-label { color: var(--da-text); }
 	.device-access .table .tr .device-access-operations {
-		grid-area: operations;
 		display: flex;
-		flex-wrap: wrap;
 		align-items: center;
 	}
 
@@ -1088,11 +1168,6 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	.device-access .da-network-summary {
 		justify-content: flex-start;
 		gap: .5rem .75rem;
-	}
-
-	.device-access .device-access-operations .device-access-mobile-label {
-		min-width: 4em;
-		margin: 0;
 	}
 
 	.da-network-controls {
@@ -1103,29 +1178,26 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	.da-network-controls .device-access-select { width: 5.6rem; }
 	.da-network-controls .btn { width: 3.15rem; }
 
-	.device-access .device-access-mobile-label {
+	.device-access .table .device-access-mobile-label {
 		display: inline-block;
-		min-width: 2.3rem;
-		margin-inline-end: .35rem;
+		flex: 0 0 4em;
+		text-align: left;
 		color: var(--da-muted);
 		font: 550 .79rem system-ui, sans-serif;
 	}
 
-	.device-access .device-access-membership .device-access-checkbox {
-		min-height: 2rem;
-	}
-
-	.device-access .device-access-membership .device-access-mobile-label {
-		margin: 0;
-	}
-
-	.device-access .device-access-empty { grid-column: 1 / -1; }
+	.device-access .device-access-membership .device-access-checkbox { min-height: 2rem; }
+	.device-access .device-access-membership .device-access-mobile-label { flex: none; }
 }
 
 @container device-access (600px < width <= 1120px) {
-	.device-access .table .tr {
-		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-		grid-template-areas: "name presence" "mac ip" "connection membership" "traffic source" "access operations";
+	.device-access .table .tr .td.device-access-name { flex-basis: 55%; }
+	.device-access .table .tr .td.device-access-source {
+		flex-basis: 50%;
+		margin-inline-start: auto;
+	}
+	.device-access .table .tr .td:is(.device-access-address, .device-access-access, .device-access-operations) {
+		flex-basis: calc(50% - .35rem);
 	}
 }
 

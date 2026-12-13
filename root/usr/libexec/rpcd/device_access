@@ -612,7 +612,7 @@ wireless_connections() {
 }
 
 reply_connections() {
-	local entries neighbors mac dev address
+	local entries neighbors mac dev address snapshot
 	entries="$(wired_connections | awk -v pattern="$mac_pattern" '
 		$1 ~ pattern && $1 != "00:00:00:00:00:00" { print $1 }' | sort -u)"
 	neighbors="$(reachable_neighbors)"
@@ -649,7 +649,10 @@ EOF
 	json_close_object
 	# A current wireless association can supersede the bridge's last-seen port.
 	wireless_connections
-	json_dump
+	# Keep the live snapshot available even if history is unavailable.
+	snapshot="$(json_dump)" || return 1
+	umask 077
+	printf '%s\n' "$snapshot" | ucode /usr/libexec/device-access-connections.uc || printf '%s\n' "$snapshot"
 }
 
 valid_mac() {
@@ -1365,7 +1368,7 @@ case "$1" in
 	call)
 		case "$2" in
 			connections) reply_connections; exit ;;
-			traffic) exec ucode "$traffic_script.uc" sample ;;
+			traffic) umask 077; exec ucode "$traffic_script.uc" sample ;;
 			logs) reply_logs; exit ;;
 		esac
 		exec 9>/var/lock/devices_wan_access.lock || fail '无法获取联网控制锁'
