@@ -779,6 +779,19 @@
 	justify-content: flex-start;
 }
 .device-access .da-device-title > span { min-width: 0; text-align: left; }
+.device-access .da-guest {
+	display: inline-block;
+	margin-inline-start: .35rem;
+	padding: 0 .35rem;
+	border-radius: .25rem;
+	background: var(--da-blue-bg);
+	color: var(--da-accent);
+	font-size: .75rem;
+	font-weight: 500;
+	line-height: 1.55;
+	white-space: nowrap;
+	vertical-align: middle;
+}
 .device-access button.da-star {
 	appearance: none;
 	display: grid;
@@ -1655,7 +1668,7 @@ return view.extend({
 		return {
 			leases: leaseData,
 			hosts: bindings.status === 'fulfilled' ? uci.sections('dhcp', 'host') : [],
-			...(connections.value ?? { connections: {}, online: {}, ssids: {}, addresses: {}, lastConnections: {}, lastSsids: {} }),
+			...(connections.value ?? { connections: {}, online: {}, ssids: {}, guests: {}, addresses: {}, lastConnections: {}, lastSsids: {} }),
 			connectionError: connections.status === 'rejected',
 			leaseError: !hasLeases,
 			bindingError: bindings.status === 'rejected'
@@ -1666,7 +1679,7 @@ return view.extend({
 		const data = checkReply(await getConnections());
 		return {
 			connections: data.connections ?? {}, online: data.online ?? {},
-			ssids: data.ssids ?? {}, addresses: data.addresses ?? {},
+			ssids: data.ssids ?? {}, guests: data.guests ?? {}, addresses: data.addresses ?? {},
 			lastConnections: data.last_connections ?? {}, lastSsids: data.last_ssids ?? {}
 		};
 	},
@@ -2353,7 +2366,11 @@ return view.extend({
 					}
 				}
 			}, toolbarIcon('star')),
-			E('span', [name || '—', ...(secondaryName ? [E('span', { class: 'preview-dhcp-name' }, `(${secondaryName})`)] : [])])
+			E('span', [
+				name || '—',
+				...(device.guest ? [E('span', { class: 'da-guest' }, ['访客'])] : []),
+				...(secondaryName ? [E('span', { class: 'preview-dhcp-name' }, `(${secondaryName})`)] : [])
+			])
 		]);
 	},
 
@@ -2548,7 +2565,7 @@ return view.extend({
 
 	drawTable(changedDevice) {
 		const query = normalizeMac(this.search) || this.search.trim().toLowerCase();
-		const { connections, online, ssids, lastConnections, lastSsids } = this.devices;
+		const { connections, online, ssids, guests, lastConnections, lastSsids } = this.devices;
 		const filtered = this.followMode === 'only' || query || this.presenceFilter || this.connectionFilter ||
 			this.networkFilter || this.sourceFilter;
 		const configured = [...this.manualMacs, ...this.selections.default, ...this.selections.whitelist,
@@ -2575,6 +2592,7 @@ return view.extend({
 				secondaryName: manualName ? device.bindingName : '',
 				detectedName: device.name,
 				presence, connection, ssid, rule, network,
+				guest: guests[device.mac] === true,
 				effective: network === 'default' ? defaultNetwork : network,
 				ip: [...device.addresses].join('、'),
 				connectionLabel: ssid || connectionNames.get(connection) || '未知'
@@ -2609,7 +2627,8 @@ return view.extend({
 			(!this.sourceFilter || device.source === this.sourceFilter) &&
 			(!this.connectionFilter || device.connection === this.connectionFilter ||
 				(device.connection === 'wireless' && device.ssid && `ssid:${device.ssid}` === this.connectionFilter)) &&
-			[device.name, device.secondaryName, device.mac, device.ssid, ...device.addresses].join(' ').toLowerCase().includes(query));
+			[device.name, device.secondaryName, device.mac, device.ssid, device.guest ? '访客' : '', ...device.addresses]
+				.join(' ').toLowerCase().includes(query));
 
 		if (this.sortKey || this.followMode === 'pinned') {
 			const { sortKey, sortDirection } = this;
@@ -3283,8 +3302,8 @@ return view.extend({
 		let job = null;
 		let app;
 		const installedVersionKey = 'device-access.preview-version';
-		const installedVersion = () => localStorage.getItem(installedVersionKey) || '1.0.0-r26';
-		const latestVersion = '1.0.0-r26';
+		const installedVersion = () => localStorage.getItem(installedVersionKey) || '1.0.0-r27';
+		const latestVersion = '1.0.0-r27';
 		let connectionsRead = 0;
 		const now = () => Math.floor(Date.now() / 1000);
 		const logKey = 'device-access.preview-logs';
@@ -3379,7 +3398,8 @@ return view.extend({
 						[mac.desktop]: 'wired', [mac.phone]: 'wireless', [mac.tablet]: 'wireless',
 						[mac.tv]: 'wired', [mac.printer]: 'wired', ...(speakerOnline ? { [mac.speaker]: 'wireless' } : {})
 					},
-					ssids: { [mac.phone]: 'Demo-5G', [mac.tablet]: 'Demo-5G', ...(speakerOnline ? { [mac.speaker]: 'Demo-IoT' } : {}) },
+					ssids: { [mac.phone]: 'Demo-5G', [mac.tablet]: 'Demo-Guest', ...(speakerOnline ? { [mac.speaker]: 'Demo-IoT' } : {}) },
+					guests: { [mac.tablet]: true },
 					last_connections: { [mac.tv]: 'wired', ...(speakerOnline ? {} : { [mac.speaker]: 'wireless' }) },
 					last_ssids: speakerOnline ? {} : { [mac.speaker]: 'Demo-IoT' },
 					online: { [mac.desktop]: true, [mac.phone]: true, [mac.tablet]: true, [mac.printer]: true, [mac.speaker]: speakerOnline },

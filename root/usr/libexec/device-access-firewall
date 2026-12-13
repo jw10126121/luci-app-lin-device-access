@@ -110,20 +110,20 @@ web_rules() {
 match_ingress() {
 	local device
 	for device in $guest_devices; do
-		printf '\t\tiifname "%s" %s\n' "$device" "$1"
+		printf '\t\tiifname "%s" goto guest_%s_policy\n' "$device" "$1"
 	done
 	for device in $lan_devices; do
-		printf '\t\tiifname "%s" jump %s\n' "$device" "$2"
+		printf '\t\tiifname "%s" goto lan_%s_policy\n' "$device" "$1"
 	done
 }
 
-lan_policy() {
-	local target="$1"
-	printf '\tchain %s_policy {\n' "$target"
+mac_policy() {
+	local chain="$1" restricted="$2"
+	printf '\tchain %s_policy {\n' "$chain"
 	printf '\t\tether saddr @allowed ether saddr != @archived return\n'
-	printf '\t\tether saddr @blocked ether saddr != @archived goto %s\n' "$target"
+	printf '\t\tether saddr @blocked ether saddr != @archived %s\n' "$restricted"
 	if [ "$policy_mode" = deny ]; then
-		printf '\t\tgoto %s\n' "$target"
+		printf '\t\t%s\n' "$restricted"
 	fi
 	printf '\t}\n'
 }
@@ -194,20 +194,22 @@ NFT
 		counter drop
 	}
 NFT
-	lan_policy lan_prerouting
-	lan_policy lan_forward
+	mac_policy lan_prerouting 'goto lan_prerouting'
+	mac_policy lan_forward 'goto lan_forward'
+	mac_policy guest_prerouting 'goto limited'
+	mac_policy guest_forward 'counter drop'
 	cat <<'NFT'
 	chain prerouting {
 		type filter hook prerouting priority raw; policy accept;
 NFT
-	match_ingress 'jump limited' lan_prerouting_policy
+	match_ingress prerouting
 	cat <<'NFT'
 	}
 
 	chain forward {
 		type filter hook forward priority filter - 1; policy accept;
 NFT
-	match_ingress 'counter drop' lan_forward_policy
+	match_ingress forward
 	cat <<'NFT'
 	}
 }

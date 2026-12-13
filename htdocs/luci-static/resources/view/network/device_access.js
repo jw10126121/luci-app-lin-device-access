@@ -426,7 +426,7 @@ return view.extend({
 		return {
 			leases: leaseData,
 			hosts: bindings.status === 'fulfilled' ? uci.sections('dhcp', 'host') : [],
-			...(connections.value ?? { connections: {}, online: {}, ssids: {}, addresses: {}, lastConnections: {}, lastSsids: {} }),
+			...(connections.value ?? { connections: {}, online: {}, ssids: {}, guests: {}, addresses: {}, lastConnections: {}, lastSsids: {} }),
 			connectionError: connections.status === 'rejected',
 			leaseError: !hasLeases,
 			bindingError: bindings.status === 'rejected'
@@ -437,7 +437,7 @@ return view.extend({
 		const data = checkReply(await getConnections());
 		return {
 			connections: data.connections ?? {}, online: data.online ?? {},
-			ssids: data.ssids ?? {}, addresses: data.addresses ?? {},
+			ssids: data.ssids ?? {}, guests: data.guests ?? {}, addresses: data.addresses ?? {},
 			lastConnections: data.last_connections ?? {}, lastSsids: data.last_ssids ?? {}
 		};
 	},
@@ -1149,7 +1149,11 @@ return view.extend({
 					}
 				}
 			}, toolbarIcon('star')),
-			E('span', [name || '—', ...(secondaryName ? [E('span', { class: 'da-dhcp-name' }, [`(${secondaryName})`])] : [])])
+			E('span', [
+				name || '—',
+				...(device.guest ? [E('span', { class: 'da-guest' }, ['访客'])] : []),
+				...(secondaryName ? [E('span', { class: 'da-dhcp-name' }, [`(${secondaryName})`])] : [])
+			])
 		]);
 	},
 
@@ -1344,7 +1348,7 @@ return view.extend({
 
 	drawTable(changedDevice) {
 		const query = normalizeMac(this.search) || this.search.trim().toLowerCase();
-		const { connections, online, ssids, lastConnections, lastSsids } = this.devices;
+		const { connections, online, ssids, guests, lastConnections, lastSsids } = this.devices;
 		const filtered = this.followMode === 'only' || query || this.presenceFilter || this.connectionFilter ||
 			this.networkFilter || this.sourceFilter;
 		const configured = [...this.manualMacs, ...this.selections.default, ...this.selections.whitelist,
@@ -1371,6 +1375,7 @@ return view.extend({
 				secondaryName: manualName ? device.bindingName : '',
 				detectedName: device.name,
 				presence, connection, ssid, rule, network,
+				guest: guests[device.mac] === true,
 				effective: network === 'default' ? defaultNetwork : network,
 				ip: [...device.addresses].join('、'),
 				connectionLabel: ssid || connectionNames.get(connection) || '未知'
@@ -1405,7 +1410,8 @@ return view.extend({
 			(!this.sourceFilter || device.source === this.sourceFilter) &&
 			(!this.connectionFilter || device.connection === this.connectionFilter ||
 				(device.connection === 'wireless' && device.ssid && `ssid:${device.ssid}` === this.connectionFilter)) &&
-			[device.name, device.secondaryName, device.mac, device.ssid, ...device.addresses].join(' ').toLowerCase().includes(query));
+			[device.name, device.secondaryName, device.mac, device.ssid, device.guest ? '访客' : '', ...device.addresses]
+				.join(' ').toLowerCase().includes(query));
 
 		if (this.sortKey || this.followMode === 'pinned') {
 			const { sortKey, sortDirection } = this;

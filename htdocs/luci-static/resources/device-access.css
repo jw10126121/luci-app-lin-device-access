@@ -814,6 +814,19 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	justify-content: flex-start;
 }
 .device-access .da-device-title > span { min-width: 0; text-align: left; }
+.device-access .da-guest {
+	display: inline-block;
+	margin-inline-start: .35rem;
+	padding: 0 .35rem;
+	border-radius: .25rem;
+	background: var(--da-blue-bg);
+	color: var(--da-accent);
+	font-size: .75rem;
+	font-weight: 500;
+	line-height: 1.55;
+	white-space: nowrap;
+	vertical-align: middle;
+}
 .device-access button.da-star {
 	appearance: none;
 	display: grid;

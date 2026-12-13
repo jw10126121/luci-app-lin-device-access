@@ -265,16 +265,17 @@ policy() {
 	case "$legacy_main_mode" in allow|deny) ;; *) migration=1 ;; esac
 	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ] ||
 	   { [ "$enabled" = 1 ] &&
-	     { [ "$(get device_access.main.backend)" != nft ] || ! lan_rules_active ||
+	     { [ "$(get device_access.main.backend)" != nft ] || ! policy_rules_active ||
 	       nft list set inet device_access temporary >/dev/null 2>&1; }; }; then
 		migration=1
 	fi
 }
 
-lan_rules_active() {
+policy_rules_active() {
 	nft list set inet device_access allowed >/dev/null 2>&1 &&
 	nft list set inet device_access blocked >/dev/null 2>&1 &&
-	nft list chain inet device_access lan_forward >/dev/null 2>&1
+	nft list chain inet device_access lan_forward >/dev/null 2>&1 &&
+	nft list chain inet device_access guest_forward_policy >/dev/null 2>&1
 }
 
 reply_mac_array() {
@@ -552,6 +553,17 @@ reachable_neighbors() {
 		}' | sort -u
 }
 
+record_interface() {
+	local group="$1" mac="$2" port="$3" previous
+	json_select "$group"
+	json_get_var previous "$mac"
+	case " $previous " in
+		*" $port "*) ;;
+		*) json_add_string "$mac" "${previous:+$previous }$port" ;;
+	esac
+	json_select ..
+}
+
 wireless_connections() {
 	local objects object status clients keys key mac associated ssid driver previous result_namespace conflicts=''
 	objects="$(ubus -t 1 list 'hostapd.*' 2>/dev/null)" || return 0
@@ -581,6 +593,7 @@ wireless_connections() {
 			[ "$mac" != 00:00:00:00:00:00 ] || continue
 			printf '%s\n' "$mac" | grep -Eq "$mac_pattern" || continue
 			json_set_namespace "$result_namespace"
+			record_interface wireless_interfaces "$mac" "${object#hostapd.}"
 			json_select connections
 			json_add_string "$mac" wireless
 			json_select ..
@@ -618,6 +631,15 @@ reply_connections() {
 	neighbors="$(reachable_neighbors)"
 	json_init
 	json_add_boolean ok 1
+	json_add_object wireless_interfaces
+	json_close_object
+	json_add_object neighbor_interfaces
+	json_close_object
+	while read -r mac dev address; do
+		[ -n "$mac" ] && record_interface neighbor_interfaces "$mac" "$dev"
+	done <<EOF
+$neighbors
+EOF
 	json_add_object connections
 	for mac in $entries; do
 		json_add_string "$mac" wired
