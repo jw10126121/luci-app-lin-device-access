@@ -1113,6 +1113,8 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	}
 
 	.device-access .table .tr {
+		--da-label-width: 3.2rem;
+		--da-label-gap: .75rem;
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
@@ -1125,6 +1127,8 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	}
 
 	.device-access .table .tr:last-child { margin-bottom: 0; }
+	.device-access .table .tr.device-access-device::before,
+	.device-access .table .tr.device-access-device > .td::before { content: none; }
 	.device-access .table .tr.da-pinned { background: var(--da-pin-bg); border-color: light-dark(#dfc58c, #78633a); }
 	.device-access button.da-star { width: 2rem; height: 2rem; margin-inline-start: -.5rem; }
 	.device-access .da-star svg { width: 1.15rem; height: 1.15rem; }
@@ -1156,7 +1160,6 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	.device-access .table .tr .td:is(.device-access-address, .device-access-source) {
 		display: flex;
 		align-items: baseline;
-		gap: .75rem;
 	}
 	.device-access .da-source-label { color: var(--da-text); }
 	.device-access .table .tr .device-access-operations {
@@ -1167,7 +1170,8 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	.device-access .table .tr .device-access-operations,
 	.device-access .da-network-summary {
 		justify-content: flex-start;
-		gap: .5rem .75rem;
+		row-gap: .5rem;
+		column-gap: 0;
 	}
 
 	.da-network-controls {
@@ -1180,14 +1184,15 @@ dialog.device-access-apply::backdrop { background: #0007; }
 
 	.device-access .table .device-access-mobile-label {
 		display: inline-block;
-		flex: 0 0 4em;
+		flex: 0 0 var(--da-label-width);
+		margin-inline-end: var(--da-label-gap);
 		text-align: left;
 		color: var(--da-muted);
 		font: 550 .79rem system-ui, sans-serif;
 	}
 
 	.device-access .device-access-membership .device-access-checkbox { min-height: 2rem; }
-	.device-access .device-access-membership .device-access-mobile-label { flex: none; }
+	.device-access .device-access-membership .device-access-mobile-label { flex: none; margin-inline-end: 0; }
 }
 
 @container device-access (600px < width <= 1120px) {
@@ -1202,6 +1207,8 @@ dialog.device-access-apply::backdrop { background: #0007; }
 }
 
 @container device-access (max-width: 600px) {
+	.device-access .table .tr.device-access-device { column-gap: var(--da-label-gap); }
+	.device-access .table .tr .td.device-access-connection { min-width: var(--da-label-width); }
 	.device-access .device-access-panel, .device-access .device-access-warning { --da-inset: .8rem; --da-space: .8rem; }
 	.device-access .device-access-logs { padding: .8rem; }
 	.device-access .device-access-filters { grid-template-columns: repeat(6, minmax(0, 1fr)); }

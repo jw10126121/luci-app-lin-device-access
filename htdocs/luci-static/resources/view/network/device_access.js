@@ -1045,7 +1045,7 @@ return view.extend({
 	networkCell({ effective, network }) {
 		const label = networkLabels[effective];
 		return E('td', { class: 'td device-access-access' }, E('div', { class: 'da-network-summary' }, [
-			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '联网状态'),
+			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '联网配置'),
 			E('span', {
 				class: 'device-access-pill da-network-current', 'data-tone': effective, 'data-network': network
 			}, network === 'default' ? `${networkLabels.default}（${label}）` : label)
@@ -1455,7 +1455,7 @@ return view.extend({
 				].map(([key, title]) => this.sortHeader(key, title)),
 				...(this.trafficEnabled ? [E('th', { class: 'th da-speed-column', scope: 'col' }, '实时网速')] : []),
 				this.sortHeader('source', '设备来源'),
-				this.sortHeader('network', '联网状态'),
+				this.sortHeader('network', '联网配置'),
 				E('th', { class: 'th device-access-operations', scope: 'col' }, '操作')
 			]),
 			...rows.map(device => {
@@ -1621,7 +1621,7 @@ return view.extend({
 		sourceSelect.disabled = this.working;
 		const networkSelect = this.networkSelect = E('select', {
 			id: 'device-access-network-filter',
-			'aria-label': '联网状态筛选',
+			'aria-label': '联网配置筛选',
 			class: 'cbi-input-select device-access-control',
 			change: event => {
 				this.networkFilter = event.target.value;
@@ -1817,9 +1817,9 @@ return view.extend({
 						E('label', { class: 'device-access-filter' }, ['在线状态', selectControl(presenceSelect)]),
 						E('label', { class: 'device-access-filter' }, ['连接方式', selectControl(connectionSelect)]),
 						E('label', { class: 'device-access-filter device-access-source-filter' }, ['设备来源', selectControl(sourceSelect)]),
-						E('label', { class: 'device-access-filter', for: networkSelect.id }, ['联网状态', selectControl(networkSelect)]),
+						E('label', { class: 'device-access-filter', for: networkSelect.id }, ['联网配置', selectControl(networkSelect)]),
 						compactSort('source', '设备来源排序', '静态绑定优先', '自动发现优先'),
-						compactSort('network', '联网状态排序', '禁网优先', '联网优先'),
+						compactSort('network', '联网配置排序', '禁网优先', '联网优先'),
 						E('button', {
 							type: 'button', class: 'btn cbi-button device-access-control',
 							disabled: this.working ? '' : null, click: clearFilters

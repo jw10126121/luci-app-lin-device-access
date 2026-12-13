@@ -1078,6 +1078,8 @@
 	}
 
 	.device-access .table .tr {
+		--da-label-width: 3.2rem;
+		--da-label-gap: .75rem;
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
@@ -1090,6 +1092,8 @@
 	}
 
 	.device-access .table .tr:last-child { margin-bottom: 0; }
+	.device-access .table .tr.device-access-device::before,
+	.device-access .table .tr.device-access-device > .td::before { content: none; }
 	.device-access .table .tr.da-pinned { background: var(--da-pin-bg); border-color: light-dark(#dfc58c, #78633a); }
 	.device-access button.da-star { width: 2rem; height: 2rem; margin-inline-start: -.5rem; }
 	.device-access .da-star svg { width: 1.15rem; height: 1.15rem; }
@@ -1121,7 +1125,6 @@
 	.device-access .table .tr .td:is(.device-access-address, .device-access-source) {
 		display: flex;
 		align-items: baseline;
-		gap: .75rem;
 	}
 	.device-access .da-source-label { color: var(--da-text); }
 	.device-access .table .tr .device-access-operations {
@@ -1132,7 +1135,8 @@
 	.device-access .table .tr .device-access-operations,
 	.device-access .preview-network-summary {
 		justify-content: flex-start;
-		gap: .5rem .75rem;
+		row-gap: .5rem;
+		column-gap: 0;
 	}
 
 	.preview-network-controls {
@@ -1145,14 +1149,15 @@
 
 	.device-access .table .device-access-mobile-label {
 		display: inline-block;
-		flex: 0 0 4em;
+		flex: 0 0 var(--da-label-width);
+		margin-inline-end: var(--da-label-gap);
 		text-align: left;
 		color: var(--da-muted);
 		font: 550 .79rem system-ui, sans-serif;
 	}
 
 	.device-access .device-access-membership .device-access-checkbox { min-height: 2rem; }
-	.device-access .device-access-membership .device-access-mobile-label { flex: none; }
+	.device-access .device-access-membership .device-access-mobile-label { flex: none; margin-inline-end: 0; }
 }
 
 @container device-access (600px < width <= 1120px) {
@@ -1167,6 +1172,8 @@
 }
 
 @container device-access (max-width: 600px) {
+	.device-access .table .tr.device-access-device { column-gap: var(--da-label-gap); }
+	.device-access .table .tr .td.device-access-connection { min-width: var(--da-label-width); }
 	.device-access .device-access-panel, .device-access .device-access-warning { --da-inset: .8rem; --da-space: .8rem; }
 	.device-access .device-access-logs { padding: .8rem; }
 	.device-access .device-access-filters { grid-template-columns: repeat(6, minmax(0, 1fr)); }
@@ -2242,7 +2249,7 @@ return view.extend({
 	networkCell({ effective, network }) {
 		const label = networkLabels[effective];
 		return E('td', { class: 'td device-access-access' }, E('div', { class: 'preview-network-summary' }, [
-			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '联网状态'),
+			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '联网配置'),
 			E('span', {
 				class: 'device-access-pill preview-network-current', 'data-tone': effective, 'data-network': network
 			}, network === 'default' ? `${networkLabels.default}（${label}）` : label)
@@ -2652,7 +2659,7 @@ return view.extend({
 				].map(([key, title]) => this.sortHeader(key, title)),
 				...(this.trafficEnabled ? [E('th', { class: 'th da-speed-column', scope: 'col' }, '实时网速')] : []),
 				this.sortHeader('source', '设备来源'),
-				this.sortHeader('network', '联网状态'),
+				this.sortHeader('network', '联网配置'),
 				E('th', { class: 'th device-access-operations', scope: 'col' }, '操作')
 			]),
 			...rows.map(device => {
@@ -2818,7 +2825,7 @@ return view.extend({
 		sourceSelect.disabled = this.working;
 		const networkSelect = this.networkSelect = E('select', {
 			id: 'device-access-network-filter',
-			'aria-label': '联网状态筛选',
+			'aria-label': '联网配置筛选',
 			class: 'cbi-input-select device-access-control',
 			change: event => {
 				this.networkFilter = event.target.value;
@@ -3014,9 +3021,9 @@ return view.extend({
 						E('label', { class: 'device-access-filter' }, ['在线状态', selectControl(presenceSelect)]),
 						E('label', { class: 'device-access-filter' }, ['连接方式', selectControl(connectionSelect)]),
 						E('label', { class: 'device-access-filter device-access-source-filter' }, ['设备来源', selectControl(sourceSelect)]),
-						E('label', { class: 'device-access-filter', for: networkSelect.id }, ['联网状态', selectControl(networkSelect)]),
+						E('label', { class: 'device-access-filter', for: networkSelect.id }, ['联网配置', selectControl(networkSelect)]),
 						compactSort('source', '设备来源排序', '静态绑定优先', '自动发现优先'),
-						compactSort('network', '联网状态排序', '禁网优先', '联网优先'),
+						compactSort('network', '联网配置排序', '禁网优先', '联网优先'),
 						E('button', {
 							type: 'button', class: 'btn cbi-button device-access-control',
 							disabled: this.working ? '' : null, click: clearFilters
@@ -3276,8 +3283,8 @@ return view.extend({
 		let job = null;
 		let app;
 		const installedVersionKey = 'device-access.preview-version';
-		const installedVersion = () => localStorage.getItem(installedVersionKey) || '1.0.0-r23';
-		const latestVersion = '1.0.0-r23';
+		const installedVersion = () => localStorage.getItem(installedVersionKey) || '1.0.0-r25';
+		const latestVersion = '1.0.0-r25';
 		let connectionsRead = 0;
 		const now = () => Math.floor(Date.now() / 1000);
 		const logKey = 'device-access.preview-logs';
