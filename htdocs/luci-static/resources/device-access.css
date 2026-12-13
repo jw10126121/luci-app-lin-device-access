@@ -278,6 +278,7 @@
 	.device-access .device-access-settings { grid-template-columns: auto 1fr auto; }
 	.device-access .device-access-settings-heading { display: contents; }
 	.device-access .device-access-settings-fields { grid-area: 1 / 2; }
+	.device-access .device-access-settings-fields > :has(#device-access-traffic-note) { flex-basis: 100%; }
 	.device-access .device-access-progress { grid-column: 1 / -1; margin: 0; }
 }
 
@@ -655,6 +656,10 @@ dialog.device-access-apply::backdrop { background: #0007; }
 	color: var(--da-tint);
 }
 
+.device-access .device-access-policy-off [data-network] {
+	filter: saturate(.25);
+}
+
 .device-access .device-access-list-tools {
 	display: grid;
 	grid-template-columns: minmax(0, 1fr);
@@ -897,7 +902,7 @@ dialog.device-access-apply::backdrop { background: #0007; }
 }
 @container device-access (width <= 740px) {
 	.device-access .da-traffic-options { margin-inline-start: 0; gap: .5rem; }
-	.device-access .da-totals-group { width: 100%; order: 1; }
+	.device-access .da-totals-group { width: 100%; }
 	.device-access .da-traffic-totals { display: grid; grid-template-columns: auto repeat(2, 1fr); gap: .4rem; }
 	.device-access .da-traffic-totals strong { min-width: 0; font-size: .875rem; }
 }

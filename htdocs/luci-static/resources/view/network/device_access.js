@@ -1167,8 +1167,8 @@ return view.extend({
 		this.scheduleTraffic(0);
 	},
 
-	trafficBar() {
-		const toggle = E('input', { type: 'checkbox', role: 'switch', change: async () => {
+	trafficSetting() {
+		const toggle = E('input', { type: 'checkbox', role: 'switch', 'aria-describedby': 'device-access-traffic-note', change: async () => {
 			toggle.disabled = true;
 			try {
 				const reply = checkReply(await setTraffic(toggle.checked));
@@ -1182,35 +1182,40 @@ return view.extend({
 		} });
 		toggle.checked = this.trafficEnabled;
 		toggle.disabled = this.working || this.readonly;
-		const controls = [refreshSwitch(toggle, '实时网速')];
-		if (this.trafficEnabled) {
-			const interval = E('select', {
-				class: 'cbi-input-select device-access-control', 'aria-label': '网速刷新间隔',
-				change: () => {
-					this.trafficInterval = Number(interval.value);
-					storePreference('traffic-interval', interval.value);
-					this.scheduleTraffic();
-				}
-			}, trafficIntervals.map(seconds => E('option', { value: seconds }, `每 ${seconds} 秒`)));
-			interval.value = String(this.trafficInterval);
-			const sort = this.trafficSort = E('select', {
-				class: 'cbi-input-select device-access-control', 'aria-label': '网速排序',
-				change: () => this.setSort(sort.value || null, -1)
-			}, [E('option', { value: '' }, '网速排序'),
-				...Object.entries(trafficSorts).map(([key, label]) => E('option', { value: key }, label))]);
-			sort.value = trafficSorts[this.sortKey] ? this.sortKey : '';
-			sort.disabled = interval.disabled = this.working;
-			const totals = label => E('div', { class: 'da-traffic-totals', 'aria-label': label }, [
-				label, ...['下载', '上传'].map((title, index) => E('strong', { class: 'da-rate', title }, [
-					index ? '↑ ' : '↓ ', E('span', { class: 'da-direction' }, `${title} `), E('span')
-				]))
-			]);
-			this.totalRates = totals('全部合计');
-			this.followRates = totals('关注合计');
-			controls.push(E('div', { class: 'da-totals-group' }, [this.totalRates, this.followRates]));
-			controls.push(E('div', { class: 'da-traffic-options' }, [selectControl(interval), selectControl(sort)]));
-		}
-		return E('div', { class: 'da-traffic-bar' }, controls);
+		return E('div', { class: 'device-access-toolbar' }, [
+			refreshSwitch(toggle, '实时网速'),
+			E('span', { id: 'device-access-traffic-note', class: 'device-access-note' }, '即时生效')
+		]);
+	},
+
+	trafficBar() {
+		const interval = E('select', {
+			class: 'cbi-input-select device-access-control', 'aria-label': '网速刷新间隔',
+			change: () => {
+				this.trafficInterval = Number(interval.value);
+				storePreference('traffic-interval', interval.value);
+				this.scheduleTraffic();
+			}
+		}, trafficIntervals.map(seconds => E('option', { value: seconds }, `每 ${seconds} 秒`)));
+		interval.value = String(this.trafficInterval);
+		const sort = this.trafficSort = E('select', {
+			class: 'cbi-input-select device-access-control', 'aria-label': '网速排序',
+			change: () => this.setSort(sort.value || null, -1)
+		}, [E('option', { value: '' }, '网速排序'),
+			...Object.entries(trafficSorts).map(([key, label]) => E('option', { value: key }, label))]);
+		sort.value = trafficSorts[this.sortKey] ? this.sortKey : '';
+		sort.disabled = interval.disabled = this.working;
+		const totals = label => E('div', { class: 'da-traffic-totals', 'aria-label': label }, [
+			label, ...['下载', '上传'].map((title, index) => E('strong', { class: 'da-rate', title }, [
+				index ? '↑ ' : '↓ ', E('span', { class: 'da-direction' }, `${title} `), E('span')
+			]))
+		]);
+		this.totalRates = totals('全部合计');
+		this.followRates = totals('关注合计');
+		return E('div', { class: 'da-traffic-bar' }, [
+			E('div', { class: 'da-totals-group' }, [this.totalRates, this.followRates]),
+			E('div', { class: 'da-traffic-options' }, [selectControl(interval), selectControl(sort)])
+		]);
 	},
 
 	updateRates() {
@@ -1554,6 +1559,7 @@ return view.extend({
 		const manualSupported = Array.isArray(state.manual_macs);
 		const enabled = E('input', {
 			id: 'device-access-enabled',
+			'aria-describedby': 'device-access-policy-status',
 			type: 'checkbox',
 			change: event => {
 				const enabled = event.target.checked;
@@ -1737,7 +1743,7 @@ return view.extend({
 				E('dt', label), value
 			]);
 		}));
-		this.table = E('table', { class: 'table' });
+		this.table = E('table', { class: state.enabled ? 'table' : 'table device-access-policy-off' });
 		this.selectAllButton = E('button', {
 			type: 'button',
 			class: 'btn cbi-button device-access-control',
@@ -1794,21 +1800,24 @@ return view.extend({
 				]),
 				E('div', { class: 'device-access-settings-fields' }, [
 					E('div', { class: 'device-access-toolbar' }, [
-						E('label', { class: 'device-access-checkbox', for: 'device-access-enabled' }, [enabled, '启用']),
-						E('span', { class: 'device-access-pill', 'data-tone': state.enabled ? 'online' : 'unknown' },
-							state.enabled ? '当前已启用' : '当前已停用')
+						E('label', { class: 'device-access-checkbox', for: 'device-access-enabled' }, [enabled, '启用联网控制']),
+						E('span', {
+							id: 'device-access-policy-status', class: 'device-access-pill',
+							'data-tone': state.enabled ? 'online' : 'unknown'
+						}, state.enabled ? '当前已启用' : '联网控制未启用，设备规则暂不生效')
 					]),
 					E('div', { class: 'da-setting' }, [
 						E('label', { for: 'device-access-mode' }, '默认模式'),
 						selectControl(modeSelect)
-					])
+					]),
+					this.trafficSetting()
 				]),
 				progress
 			]),
 			...(!this.hasPermission ? [E('div', { class: 'device-access-warning' }, '当前账号没有修改联网控制配置的权限。')] : []),
 			...(!Array.isArray(state.lists?.default) ? [E('div', { class: 'device-access-warning' }, '请更新联网控制后端后再修改配置。')] : []),
 			...(state.migration ? [E('div', { class: 'device-access-warning' },
-				'点击「保存并应用」可更新联网控制规则。'
+				'联网控制规则需要更新。请核对默认模式和设备名单，访客也会按这些规则联网。确认后点击「保存并应用」。'
 				+ (state.legacy_nikki ? '迁移时会清理插件生成的旧版 Nikki 规则，服务可用时重启一次。' : ''))] : []),
 			this.leaseError, this.bindingError, this.connectionError,
 			deviceStats,
@@ -1817,7 +1826,7 @@ return view.extend({
 					E('div', { class: 'da-list-heading' }, [
 						E('h3', { id: 'device-access-list' }, '设备列表'), this.trafficNotice
 					]),
-					this.trafficBar(),
+					...(this.trafficEnabled ? [this.trafficBar()] : []),
 					E('div', { class: 'device-access-toolbar device-access-filters' }, [
 						search,
 						E('label', { class: 'device-access-filter' }, ['在线状态', selectControl(presenceSelect)]),

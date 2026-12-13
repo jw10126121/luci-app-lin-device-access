@@ -276,4 +276,14 @@ if [ "$enabled" = 1 ]; then
 	read_policy && read_scope || exit 1
 fi
 
+if [ "$1" = upgrade ]; then
+	[ "$enabled" = 1 ] && [ -n "$lan_devices" ] || exit 1
+	if [ -n "$guest_devices" ] && { [ "$policy_mode" = allow ] || [ -n "$allowed" ]; } &&
+	   nft list chain inet device_access forward >/dev/null 2>&1 &&
+	   ! nft list chain inet device_access guest_forward_policy >/dev/null 2>&1; then
+		echo 'device-access: 旧规则统一禁止访客联网，请先确认访客权限。' >&2
+		exit 1
+	fi
+fi
+
 load_rules
