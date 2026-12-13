@@ -2,6 +2,7 @@
 update_package=luci-app-lin-device-access
 update_repo=jw10126121/luci-app-lin-device-access
 update_api="https://api.github.com/repos/$update_repo"
+update_releases="https://github.com/$update_repo/releases"
 update_index=device-access-packages.adb
 
 github_request() {
@@ -36,15 +37,60 @@ read_installed_version() {
 	esac
 }
 
+newer_release() {
+	local order
+	latest_version="$1"
+	release_url="$update_releases/tag/v$latest_version"
+	case "$update_format" in
+		apk)
+			order="$(apk version -t "$latest_version" "$installed_version")" || fail '无法比较 APK 版本'
+			[ "$order" = '>' ] || return 1
+			update_filename="$update_package-$latest_version.apk"
+			;;
+		ipk)
+			opkg compare-versions "$latest_version" '>>' "$installed_version" || return 1
+			update_filename="${update_package}_${latest_version}_all.ipk"
+			;;
+	esac
+}
+
+release_checksum() {
+	awk -v name="$1" '$2 == name {
+		if (NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-f]/ || found++) exit 1
+		print $1
+	} END { if (!found) exit 1 }' "$update_dir/SHA256SUMS"
+}
+
+read_public_release() {
+	local redirect version
+	redirect="$(github_request -I --connect-timeout 3 --max-time 5 -o /dev/null \
+		-w '%{redirect_url}' "$update_releases/latest")" || return 1
+	case "$redirect" in
+		"$update_releases/tag/v"*) version="${redirect#"$update_releases/tag/v"}" ;;
+		*) return 1 ;;
+	esac
+	update_version_valid "$version" || return 1
+	newer_release "$version" || return 0
+	github_request -fL --connect-timeout 3 --max-time 6 --max-filesize 4096 \
+		-o "$update_dir/SHA256SUMS" "$update_releases/download/v$version/SHA256SUMS" || return 1
+	package_sha="$(release_checksum "$update_filename")" || fail '发布校验清单缺少有效的安装包 SHA-256'
+	if [ "$update_format" = apk ]; then
+		index_sha="$(release_checksum "$update_index")" || fail '发布校验清单缺少有效的 APK 索引 SHA-256'
+	fi
+	update_available=1
+}
+
 read_latest_release() {
-	local http tag_name keys key name digest asset_state asset_id prerelease draft order
+	local http tag_name keys key name digest asset_state asset_id prerelease draft
 	command -v curl >/dev/null || fail '路由器缺少 curl，无法检查更新'
 	detect_update_format || fail '未找到支持的包管理器'
 
 	installed_version="$(read_installed_version)"
 	[ -n "$installed_version" ] || fail '无法读取联网控制的已安装版本'
-	latest_version='' update_available=0 update_note=''
-	http="$(github_request --connect-timeout 5 --max-time 12 --max-filesize 262144 \
+	update_available=0 update_note='' package_id='' index_id=''
+	read_public_release && return 0
+	latest_version=''
+	http="$(github_request --connect-timeout 4 --max-time 8 --max-filesize 262144 \
 		-H 'Accept: application/vnd.github+json' \
 		-w '%{http_code}' -o "$update_dir/release.json" "$update_api/releases/latest")" ||
 		fail '无法连接 GitHub 检查更新，请检查路由器的网络连接'
@@ -54,30 +100,18 @@ read_latest_release() {
 			update_note='暂无可用的公开正式版本。'
 			return 0
 			;;
-		403|429) fail 'GitHub 暂时拒绝查询或限制请求频率，请稍后重试' ;;
+		403|429) fail "无法读取公开发布信息，GitHub API 拒绝查询（HTTP $http）。请稍后重试或从 GitHub Releases 手动安装" ;;
 		*) fail "GitHub 版本查询失败（HTTP $http）" ;;
 	esac
 	json_load_file "$update_dir/release.json" || fail '无法解析 GitHub 发布信息'
 	json_get_vars tag_name prerelease draft
 	[ "$prerelease" = 0 ] && [ "$draft" = 0 ] || fail 'GitHub 未返回正式发布版本'
-	latest_version="${tag_name#v}"
-	if [ "$tag_name" != "v$latest_version" ] || ! update_version_valid "$latest_version"; then
+	if [ "${tag_name#v}" = "$tag_name" ] || ! update_version_valid "${tag_name#v}"; then
 		fail 'GitHub 发布标签格式无效'
 	fi
-	release_url="https://github.com/$update_repo/releases/tag/$tag_name"
-	case "$update_format" in
-		apk)
-			order="$(apk version -t "$latest_version" "$installed_version")" || fail '无法比较 APK 版本'
-			[ "$order" = '>' ] || return 0
-			update_filename="$update_package-$latest_version.apk"
-			;;
-		ipk)
-			opkg compare-versions "$latest_version" '>>' "$installed_version" || return 0
-			update_filename="${update_package}_${latest_version}_all.ipk"
-			;;
-	esac
+	newer_release "${tag_name#v}" || return 0
 
-	package_sha='' index_sha='' package_id='' index_id=''
+	package_sha='' index_sha=''
 	if ! json_select assets || ! json_get_keys keys; then
 		fail 'GitHub 发布缺少安装包'
 	fi
@@ -126,9 +160,11 @@ check_update() (
 )
 
 download_update_file() {
-	local name="$1" digest="$2" id="$3"
+	local name="$1" digest="$2" id="$3" url
+	url="$update_releases/download/v$latest_version/$name"
+	if [ -n "$id" ]; then url="$update_api/releases/assets/$id"; fi
 	github_request -fL --connect-timeout 8 --max-time 60 --max-filesize 2097152 \
-		-H 'Accept: application/octet-stream' -o "$update_dir/$name" "$update_api/releases/assets/$id" ||
+		-H 'Accept: application/octet-stream' -o "$update_dir/$name" "$url" ||
 		fail "无法下载更新文件 $name"
 	(
 		cd "$update_dir" && printf '%s  %s\n' "$digest" "$name" | sha256sum -c -

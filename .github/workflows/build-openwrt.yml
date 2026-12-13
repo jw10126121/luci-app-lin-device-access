@@ -85,6 +85,8 @@ jobs:
           for file in "${files[@]}"; do
             test -s "$file"
           done
+          cat "$apk_dir/SHA256SUMS" "$ipk_dir/SHA256SUMS" > SHA256SUMS
+          files+=(SHA256SUMS)
 
           if ! release="$(gh release view "$RELEASE_TAG" --json databaseId,isDraft)"; then
             gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
@@ -98,7 +100,7 @@ jobs:
 
           release_id="$(jq -r '.databaseId' <<< "$release")"
           assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets")"
-          jq -e 'length == 3' <<< "$assets" > /dev/null
+          jq -e --argjson count "${#files[@]}" 'length == $count' <<< "$assets" > /dev/null
           for file in "${files[@]}"; do
             checksum="$(sha256sum "$file")"
             jq -e --arg name "${file##*/}" --arg digest "sha256:${checksum%% *}" \
