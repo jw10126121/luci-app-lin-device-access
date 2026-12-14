@@ -1,0 +1,216 @@
+// Run from the project root with node --test tests/device-access.test.cjs
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+
+const source = readFileSync('htdocs/luci-static/resources/view/network/device_access.js', 'utf8');
+// Load the production helpers with just the LuCI globals they use.
+const helpers = new Function('rpc', 'L', 'E', source.slice(0, source.indexOf('return view.extend(')) +
+	'return { interfaceSubnets, deviceRows, planBindings, addressDetails, addressList };');
+const { interfaceSubnets, deviceRows, planBindings, addressDetails, addressList } = helpers(
+	{ declare() {} }, { toArray: value => value == null ? [] : [].concat(value) },
+	(tag, attrs, children) => ({ tag, attrs, children }));
+
+const mac = '02:00:00:00:00:01', other = '02:00:00:00:00:02';
+const lan = { mac, zone: 'lan', ip: '192.168.0.90' };
+const guest = { mac, zone: 'guest', ip: '192.168.9.145' };
+const iface = (zone, address, mask) => ({ interface: zone, up: true, 'ipv4-address': [{ address, mask }] });
+const subnets = interfaceSubnets({ interface: [iface('lan', '192.168.0.1', 24), iface('guest', '192.168.9.129', 25)] });
+const snapshot = {
+	subnets, hosts: [lan, guest], online: { [mac]: true }, connections: { [mac]: 'wireless' },
+	addresses: { '192.168.0.101': mac, [guest.ip]: mac },
+	leases: [{ macaddr: mac, ipaddr: '192.168.0.101' }, { macaddr: mac, ipaddr: guest.ip }]
+};
+
+function row(zone, overrides = {}) {
+	const rows = deviceRows({ ...snapshot, zones: { [mac]: zone }, ...overrides }, []);
+	assert.equal(rows.length, 1);
+	return rows[0];
+}
+
+test('roaming keeps a single row and ignores observations from the previous bridge', () => {
+	const main = row('lan');
+	assert.equal(main.primary, '192.168.0.101');
+	assert.equal(main.bindingIP, lan.ip);
+	assert.ok(addressDetails(main).some(line => line.includes(guest.ip)));
+	assert.deepEqual(addressDetails(main, subnets, main.currentZone), [
+		'当前地址　192.168.0.101', '主网静态绑定　192.168.0.90'
+	]);
+	assert.equal(row('guest').primary, guest.ip);
+	assert.equal(row('guest').bindingIP, guest.ip);
+	assert.equal(row('guest', { hosts: [lan] }).bindingIP, '');
+	assert.equal(row('').primary, '');
+});
+
+test('a previous reservation or lease does not establish a current IP', () => {
+	const waiting = row('guest', { hosts: [lan], leases: [], addresses: { [lan.ip]: mac } });
+	assert.equal(waiting.primary, '');
+	assert.equal(addressList(waiting).children, '—');
+	const offline = row('guest', { online: {}, addresses: {} });
+	assert.equal(offline.current, '');
+	assert.equal(offline.currentZone, '');
+	assert.equal(offline.zone, 'guest');
+	assert.equal(offline.lastIP, guest.ip);
+	assert.equal(offline.primary, guest.ip);
+});
+
+function displayedIPs(device) {
+	return addressList(device).children.map(line => {
+		assert.equal(line.tag, 'span');
+		assert.equal(line.attrs.click, undefined);
+		return line.children;
+	});
+}
+
+test('IPv4 lines show current or last IP followed by a distinct same-network binding', () => {
+	assert.deepEqual(displayedIPs(row('lan')), ['192.168.0.101', lan.ip]);
+	assert.deepEqual(displayedIPs(row('guest')), [guest.ip]);
+	assert.deepEqual(displayedIPs(row('guest', { hosts: [lan] })), [guest.ip]);
+	const offline = { online: {}, addresses: {} };
+	assert.deepEqual(displayedIPs(row('lan', offline)), ['192.168.0.101', lan.ip]);
+	assert.deepEqual(displayedIPs(row('guest', offline)), [guest.ip]);
+	for (const online of [{}, snapshot.online]) {
+		const onlyBinding = row('lan', { online, addresses: {}, leases: [] });
+		assert.equal(onlyBinding.current, '');
+		assert.deepEqual(displayedIPs(onlyBinding), [lan.ip]);
+	}
+});
+
+test('cached addresses stay display-only and never follow a device onto another network', () => {
+	const cached = '192.168.0.112', lastIPs = { [mac]: cached };
+	const offline = { lastIPs, online: {}, addresses: {}, leases: [] };
+	const device = row('lan', offline);
+	assert.deepEqual(displayedIPs(device), [cached, lan.ip]);
+	assert.equal(device.current, '');
+	assert.equal(device.addresses.has(cached), false);
+	assert.deepEqual(displayedIPs(row('lan', { ...offline, lastIPs: { [mac]: lan.ip } })), [lan.ip]);
+	assert.deepEqual(displayedIPs(row('guest', offline)), [guest.ip]);
+	assert.deepEqual(displayedIPs(row('lan', { lastIPs })), ['192.168.0.101', lan.ip]);
+	assert.deepEqual(deviceRows({ ...snapshot, lastIPs, hosts: [], connections: {}, online: {}, addresses: {}, leases: [] }, []), []);
+});
+
+test('discovered device bindings follow the live connection and reject stale edits', () => {
+	const binding = { ...guest, followConnection: true };
+	const plan = device => planBindings([lan], [binding], [device], subnets);
+	const hosts = [lan];
+	assert.deepEqual(plan(row('guest', { hosts })), [{ target: undefined, values: { mac, ip: guest.ip } }]);
+	for (const device of [row('lan', { hosts }), row('', { hosts }), row('guest', { hosts, online: {} })])
+		assert.throws(() => plan(device), /接入网络/);
+	assert.throws(() => planBindings([], [binding], [], subnets), /接入网络/);
+	assert.throws(() => planBindings([], [{ ...binding, ip: lan.ip }], [row('guest')], subnets), /所选网段/);
+	assert.equal(planBindings([], [{ ...lan, followConnection: true }], [row('lan')], subnets)[0].values.ip, lan.ip);
+});
+
+test('manual registration stays separate from naming a device or setting its rule', () => {
+	const view = new Function('rpc', 'view', source)({ declare() {} }, { extend: methods => methods });
+	view.manualMacs = new Set();
+	view.records = { removed: {} };
+	view.configureDevice(mac);
+	assert.equal(view.manualMacs.has(mac), false);
+	view.configureDevice(mac, true);
+	view.configureDevice(mac);
+	assert.equal(view.manualMacs.has(mac), true);
+	assert.equal(planBindings([], [guest], [row('lan')], subnets)[0].values.ip, guest.ip);
+});
+
+test('one MAC may reserve disjoint subnets, including in the same pending batch', () => {
+	assert.equal(planBindings([], [lan, guest], [], subnets).length, 2);
+	assert.throws(() => planBindings([lan], [{ ...lan, ip: '192.168.0.91' }], [], subnets));
+	assert.throws(() => planBindings([lan], [guest], [], subnets.slice(1)));
+	assert.throws(() => planBindings([], [guest, { ...guest, mac: other }], [], subnets));
+	assert.throws(() => planBindings([], [lan], [{ mac: other, addresses: [lan.ip] }], subnets));
+});
+
+test('shared reservation rename requires an exact match and targets only that section', () => {
+	const shared = { ...lan, '.name': 'shared', mac: [mac, other] };
+	const edit = { ...lan, name: 'phone', replace: true };
+	const devices = [{ mac: other, addresses: [lan.ip] }];
+	assert.equal(planBindings([shared, guest], [edit], devices, subnets)[0].target, 'shared');
+	assert.throws(() => planBindings([shared, guest], [lan], devices, subnets));
+	assert.throws(() => planBindings([], [edit], [], subnets));
+});
+
+test('subnet checks use actual masks and reject ambiguous networks and reserved addresses', () => {
+	for (const last of [127, 128, 129, 255])
+		assert.throws(() => planBindings([], [{ ...guest, ip: `192.168.9.${last}` }], [], subnets));
+	const overlap = interfaceSubnets({ interface: [iface('lan', '192.168.9.1', 24)] });
+	assert.throws(() => planBindings([], [guest], [], subnets.concat(overlap)));
+	assert.throws(() => planBindings([], [{ ...guest, zone: 'lan' }], [], subnets));
+});
+
+// Capture the editor controls and callbacks without a browser or an active LuCI session.
+function manualEditor(device) {
+	const fields = {}, events = [];
+	function element(tag, attrs, children) {
+		const node = { ...attrs, textContent: children, classList: { toggle() {} }, replaceChildren() {},
+			addEventListener(type, fn) { this[type] = fn; } };
+		if (attrs?.id) fields[attrs.id] = node;
+		if (attrs?.role) fields[attrs.role] = node;
+		if (tag === 'form') fields.form = node;
+		if (attrs?.type === 'submit') fields.save = node;
+		return node;
+	}
+	const ui = { showModal() {}, hideModal() { events.push('close'); } };
+	const view = new Function('rpc', 'view', 'E', 'ui', source)({ declare() {} }, { extend: methods => methods }, element, ui);
+	Object.assign(view, {
+		devices: { subnets }, devicesByMac: new Map([[mac, device]]), editorHosts: [], operations: [],
+		editorPolicy() {}, recordEdit(edit, binding) { this.operations.push(binding); }, resetEditor() { this.operations = []; },
+		focusDeviceEditor() {}, refreshDevices() { events.push('refresh'); }
+	});
+	view.showDevicePolicy({ device: { ...device, manual: true } });
+	return { view, fields, events, zone: fields['da-binding-zone'], ip: fields['da-device-ip'] };
+}
+
+test('manual editor follows live network, respects a switch and ignores offline history', () => {
+	const { zone, ip } = manualEditor(row('guest'));
+	assert.equal(zone.value, 'guest');
+	assert.equal(ip.value, guest.ip);
+	zone.value = 'lan';
+	zone.change();
+	assert.equal(zone.value, 'lan');
+	assert.equal(ip.value, lan.ip);
+	assert.equal(manualEditor(row('lan')).zone.value, 'lan');
+	assert.equal(manualEditor(row('guest', { online: {} })).zone.value, 'lan');
+});
+
+test('a failed save preserves the form and a successful retry closes before refresh', async () => {
+	const { view, fields, events, zone, ip } = manualEditor(row('guest', { hosts: [] }));
+	fields['da-add-binding'].checked = true;
+	ip.value = '192.168.9.161';
+	const submit = () => fields.form.submit({ preventDefault() {} });
+	let fail;
+	view.saveEdits = onError => new Promise(resolve => {
+		fail = () => { onError(new Error('保存失败')); resolve(false); };
+	});
+	const saving = submit();
+	assert.equal(fields.save.textContent, '正在保存…');
+	assert.equal(fields.save.disabled, true);
+	fail();
+	await saving;
+	assert.deepEqual(events, []);
+	assert.equal(fields.alert.textContent, '保存失败');
+	assert.equal(fields.save.disabled, false);
+	assert.equal(fields.form.inert, false);
+	assert.equal(zone.value, 'guest');
+	assert.equal(ip.value, '192.168.9.161');
+	view.saveEdits = async () => true;
+	await submit();
+	assert.deepEqual(events, ['close', 'refresh']);
+	assert.deepEqual(view.operations.map(({ zone, ip }) => [zone, ip]), [['guest', '192.168.9.161']]);
+});
+
+test('a delayed device refresh cannot undo a reset or a newer save', async () => {
+	const view = new Function('rpc', 'view', source)({ declare() {} }, { extend: methods => methods });
+	let finish;
+	Object.assign(view, {
+		devices: snapshot, refreshButton: {}, content: { isConnected: true }, working: false,
+		readDevices: () => new Promise(resolve => { finish = resolve; }), scheduleOnlineRefresh() {}
+	});
+	const refreshing = view.refreshDevices();
+	await Promise.resolve();
+	const reset = view.devices = { ...snapshot, hosts: [] };
+	finish(snapshot);
+	await refreshing;
+	assert.equal(view.devices, reset);
+	assert.equal(view.refreshButton.disabled, false);
+});

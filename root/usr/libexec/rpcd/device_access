@@ -374,7 +374,7 @@ reply_policy_fields() {
 }
 
 reply_status() {
-	local line namespace mac ip replace name
+	local line namespace mac ip replace zone name
 	reset_requested
 	json_set_namespace DEVICE_ACCESS_OPERATION_ namespace
 	while IFS= read -r line; do
@@ -415,7 +415,7 @@ EOF_DRAFT_PARSE
 			"$requested_manual_macs" "$requested_names" "$requested_archives" "$requested_default_macs"
 		json_close_object
 		json_add_array bindings
-		while IFS="$record_tab" read -r mac ip replace name; do
+		while IFS="$record_tab" read -r mac ip replace zone name; do
 			[ -n "$mac" ] || continue
 			json_add_object ''
 			json_add_string mac "$mac"
@@ -804,7 +804,7 @@ parse_records() {
 }
 
 parse_binding() {
-	local mac ip name replace
+	local mac ip name replace zone=auto
 	json_is_a "$1" object || fail 'DHCP 静态绑定格式无效'
 	json_select "$1"
 	json_is_a mac string && json_is_a ip string && json_is_a name string && json_is_a replace boolean ||
@@ -813,6 +813,10 @@ parse_binding() {
 	json_get_var ip ip
 	json_get_var name name
 	json_get_var replace replace
+	if json_get_type _ zone; then
+		json_is_a zone string && json_get_var zone zone || fail '绑定网络无效'
+		case "$zone" in lan|guest) ;; *) fail '绑定网络无效' ;; esac
+	fi
 	json_select ..
 	valid_mac "$mac" || fail 'DHCP 静态绑定的 MAC 地址无效'
 	validate_text "$ip" 15 && printf '%s\n' "$ip" | awk -F '[.]' '
@@ -820,40 +824,13 @@ parse_binding() {
 		{ for (i=1; i<=4; i++) if ($i !~ /^(0|[1-9][0-9]?[0-9]?)$/ || $i > 255) exit 1 }
 	' || fail '请输入有效的静态 IPv4 地址'
 	validate_text "$name" 512 || fail 'DHCP 静态绑定的主机名无效'
-	requested_bindings="$requested_bindings$mac$record_tab$ip$record_tab$replace$record_tab$name$record_newline"
+	requested_bindings="$requested_bindings$mac$record_tab$ip$record_tab$replace$record_tab$zone$record_tab$name$record_newline"
 }
 
-# Resolve replacements by both MAC and IP against the current config. Never
-# accept a section identifier from the browser. Check the whole draft too.
 plan_bindings() {
-	local config
-	config="$(uci -X show dhcp)" || fail '无法读取 DHCP 静态绑定'
-	printf '%s\n%s' "$config" "$requested_bindings" | awk -F '\t' '
-		/^dhcp\.[a-zA-Z0-9_]+=host$/ { hosts[substr($0,1,length($0)-5)]=1; next }
-		/^dhcp\.[a-zA-Z0-9_]+\.(mac|ip)=/ {
-			split($0,key,/[.=]/)
-			section="dhcp." key[2]
-			if (!(section in hosts)) next
-			sub(/^[^=]*=/, ""); gsub(/\047/, "")
-			n=split(tolower($0), values, /[ \t]+/)
-			for (i=1; i<=n; i++) {
-				value=values[i]; gsub(/-/, ":", value)
-				if (key[3]=="mac") macs[value] = (value in macs && macs[value]!=section) ? "conflict" : section
-				else ips[value] = (value in ips && ips[value]!=section) ? "conflict" : section
-			}
-			next
-		}
-		/^[0-9a-f][0-9a-f]:/ {
-			if ($3 == 1) {
-				if (macs[$1] !~ /^dhcp\./ || macs[$1] != ips[$2]) exit 1
-				section=macs[$1]
-			} else {
-				if (($1 in macs) || ($2 in ips)) exit 1
-				section="new"
-			}
-			macs[$1]=ips[$2]="reserved"
-		}
-	' || fail 'DHCP 静态绑定已变化或 MAC、IP 已被使用，请刷新并更换后重试'
+	local error
+	error="$({ reachable_neighbors; printf '%s' "$requested_bindings"; } | ucode /usr/libexec/device-access-bindings.uc)" ||
+		fail "${error:-无法检查 DHCP 静态绑定，请刷新后重试。}"
 }
 
 reset_requested() {
