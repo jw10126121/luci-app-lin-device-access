@@ -3,7 +3,7 @@
 		"description": "Manage device Internet access",
 		"read": {
 			"ubus": {
-				"device_access": [ "status", "connections", "traffic", "logs" ],
+				"device_access": [ "pending", "status", "connections", "traffic", "logs" ],
 				"luci-rpc": [ "getDHCPLeases" ]
 			},
 			"uci": [ "dhcp" ]

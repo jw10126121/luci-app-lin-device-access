@@ -7,7 +7,7 @@ LUCI_PKGARCH:=all
 # The SDK's CSSTidy strips the device list's container queries.
 LUCI_MINIFY_CSS:=0
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=30
+PKG_RELEASE:=31
 PKG_LICENSE:=Apache-2.0 ISC
 PKG_LICENSE_FILES:=LICENSE NOTICE
 
@@ -22,7 +22,7 @@ endef
 
 define Package/luci-app-lin-device-access/postinst
 [ -n "$${IPKG_INSTROOT}" ] || {
-	/usr/libexec/rpcd/device_access upgrade || logger -t device_access '联网控制规则未能自动更新，请在 LuCI 检查设置并保存应用。'
+	/usr/libexec/rpcd/device_access upgrade || logger -t device_access '联网控制规则未能自动更新，请在 LuCI 检查设置并点击「应用」。'
 	if [ "$$(uci -q get firewall.device_access_traffic.path)" = /usr/libexec/device-access-traffic ]; then
 		/usr/libexec/device-access-traffic
 	fi

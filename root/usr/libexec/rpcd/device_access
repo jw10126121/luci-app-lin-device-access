@@ -373,6 +373,18 @@ reply_policy_fields() {
 	reply_records "$6" "$7"
 }
 
+# Other LuCI pages only need a count, not the device list or firewall status.
+reply_pending() {
+	local operations count=0
+	operations="$(get device_access.draft.operations)"
+	if [ -n "$operations" ]; then
+		count="$(printf '%s\n' "$operations" | awk 'NF { n++ } END { print n+0 }')"
+	elif get device_access.draft.enabled >/dev/null; then
+		count=1
+	fi
+	printf '{"count":%s}\n' "$count"
+}
+
 reply_status() {
 	local line namespace
 	reset_requested
@@ -800,7 +812,76 @@ parse_records() {
 	json_select ..
 }
 
+parse_binding() {
+	local mac ip name replace
+	json_is_a binding object || fail 'DHCP 静态绑定格式无效'
+	json_select binding
+	json_is_a mac string && json_is_a ip string && json_is_a name string && json_is_a replace boolean ||
+		fail 'DHCP 静态绑定参数无效'
+	json_get_var mac mac
+	json_get_var ip ip
+	json_get_var name name
+	json_get_var replace replace
+	json_select ..
+	valid_mac "$mac" || fail 'DHCP 静态绑定的 MAC 地址无效'
+	validate_text "$ip" 15 && printf '%s\n' "$ip" | awk -F '[.]' '
+		NF != 4 { exit 1 }
+		{ for (i=1; i<=4; i++) if ($i !~ /^(0|[1-9][0-9]?[0-9]?)$/ || $i > 255) exit 1 }
+	' || fail '请输入有效的静态 IPv4 地址'
+	validate_text "$name" 512 || fail 'DHCP 静态绑定的主机名无效'
+	requested_bindings="$requested_bindings$mac$record_tab$ip$record_tab$replace$record_tab$name$record_newline"
+}
+
+# Resolve replacements by both MAC and IP against the current config. Never
+# accept a section identifier from the browser. Check the whole draft too.
+plan_bindings() {
+	local config
+	config="$(uci -X show dhcp)" || fail '无法读取 DHCP 静态绑定'
+	binding_plan="$(printf '%s\n%s' "$config" "$requested_bindings" | awk -F '\t' '
+		/^dhcp\.[a-zA-Z0-9_]+=host$/ { hosts[substr($0,1,length($0)-5)]=1; next }
+		/^dhcp\.[a-zA-Z0-9_]+\.(mac|ip)=/ {
+			split($0,key,/[.=]/)
+			section="dhcp." key[2]
+			if (!(section in hosts)) next
+			sub(/^[^=]*=/, ""); gsub(/\047/, "")
+			n=split(tolower($0), values, /[ \t]+/)
+			for (i=1; i<=n; i++) {
+				value=values[i]; gsub(/-/, ":", value)
+				if (key[3]=="mac") macs[value] = (value in macs && macs[value]!=section) ? "conflict" : section
+				else ips[value] = (value in ips && ips[value]!=section) ? "conflict" : section
+			}
+			next
+		}
+		/^[0-9a-f][0-9a-f]:/ {
+			if ($3 == 1) {
+				if (macs[$1] !~ /^dhcp\./ || macs[$1] != ips[$2]) exit 1
+				section=macs[$1]
+			} else {
+				if (($1 in macs) || ($2 in ips)) exit 1
+				section="new"
+			}
+			macs[$1]=ips[$2]="reserved"
+			print section "\t" $1 "\t" $2 "\t" $4
+		}
+	')" || fail 'DHCP 静态绑定已变化或 MAC、IP 已被使用，请刷新并更换后重试'
+}
+
+stage_bindings() {
+	local section mac ip name
+	while IFS="$record_tab" read -r section mac ip name; do
+		if [ "$section" = new ]; then
+			section="$(uci add dhcp host)" || return 1
+			section="dhcp.$section"
+			uci set "$section.mac=$mac" && uci set "$section.ip=$ip" || return 1
+		fi
+		if [ -n "$name" ]; then uci set "$section.name=$name" || return 1; fi
+	done <<EOF_BINDINGS
+$binding_plan
+EOF_BINDINGS
+}
+
 reset_requested() {
+	requested_bindings=''
 	requested="$enabled"
 	requested_mode="$mode"
 	requested_whitelist="$whitelist"
@@ -829,6 +910,7 @@ parse_operation() {
 	[ -n "$fields" ] || fail '联网控制操作缺少配置变更'
 	for field in $fields; do
 		case "$field" in
+			binding) parse_binding ;;
 			enabled)
 				json_is_a enabled boolean || fail '启用状态无效'
 				json_get_var requested enabled
@@ -1137,6 +1219,9 @@ rollback() {
 	if [ "$firewall_reloaded" = 1 ]; then
 		/etc/init.d/firewall reload 9>&- || broken=1
 	fi
+	if [ "$dhcp_reloaded" = 1 ]; then
+		/etc/init.d/dnsmasq reload 9>&- || broken=1
+	fi
 	if [ "$nikki_restarted" = 1 ]; then
 		restart_nikki || broken=1
 	fi
@@ -1169,6 +1254,7 @@ prepare_change() {
 	commits=''
 	approval_touched=0
 	firewall_reloaded=0
+	dhcp_reloaded=0
 	nikki_restarted=0
 	trap 'abort_change "联网控制操作中断"' INT TERM
 }
@@ -1186,6 +1272,7 @@ reply_applied_policy() {
 }
 
 save_draft() {
+	if [ -n "$requested_bindings" ]; then plan_bindings; fi
 	packages=device_access
 	check_clean device_access
 	prepare_change
@@ -1257,7 +1344,7 @@ changed_archives() {
 }
 
 apply() {
-	local config firewall_changes=0 reload=0 refresh=0 archive_changes current_backend include_path line
+	local config dhcp_changes=0 firewall_changes=0 reload=0 refresh=0 archive_changes current_backend include_path line
 	current_backend="$(get device_access.main.backend)"
 	include_path="$(get firewall.device_access_nft.path)"
 	packages=device_access
@@ -1269,6 +1356,11 @@ apply() {
 		packages="$packages firewall"
 	fi
 	if [ "$legacy_nikki" = 1 ]; then packages="$packages nikki"; fi
+
+	if [ -n "$requested_bindings" ]; then
+		dhcp_changes=1
+		packages="$packages dhcp"
+	fi
 
 	archive_changes="$(changed_archives | tr '\n' ' ')"
 	if [ "$requested" != "$enabled" ] ||
@@ -1285,10 +1377,11 @@ apply() {
 	if [ "$reload" = 1 ]; then refresh=1; fi
 
 	step=0
-	total_steps=$((3 + operation_count + reload + refresh))
+	total_steps=$((3 + operation_count + reload + refresh + dhcp_changes))
 	if [ "$legacy_nikki" = 1 ] && [ -x /etc/init.d/nikki ]; then total_steps=$((total_steps + 1)); fi
 	next_step '检查当前配置'
 	for config in $packages; do check_clean "$config"; done
+	if [ "$dhcp_changes" = 1 ]; then plan_bindings; fi
 	if [ "$requested" = 1 ] && [ "$refresh" = 1 ]; then
 		sync_approval preflight >&2 || fail '联网控制规则校验失败，请检查 LAN 接口和 LuCI 监听配置'
 	fi
@@ -1307,6 +1400,9 @@ apply() {
 $request_ops
 EOF_APPLY_OPERATIONS
 	json_cleanup
+	if [ "$dhcp_changes" = 1 ]; then
+		stage_bindings || abort_change '无法写入 DHCP 静态绑定'
+	fi
 	stage_snapshot || abort_change '无法保存联网控制配置'
 	delete_if_present device_access.main.mac || abort_change '无法迁移旧联网控制名单'
 	delete_if_present device_access.draft || abort_change '无法清除待应用的联网控制配置'
@@ -1329,6 +1425,11 @@ EOF_APPLY_OPERATIONS
 	if [ "$legacy_nikki" = 1 ]; then
 		commits="$commits nikki"
 		uci commit nikki || abort_change 'Nikki 旧规则清理失败'
+	fi
+
+	if [ "$dhcp_changes" = 1 ]; then
+		commits="$commits dhcp"
+		uci commit dhcp || abort_change 'DHCP 静态绑定提交失败'
 	fi
 
 	# Installing the approval table may remove fw4's flowtable even before
@@ -1359,6 +1460,11 @@ EOF_APPLY_OPERATIONS
 		sync_approval >&2 || abort_change "无法移除联网控制规则"
 	fi
 
+	if [ "$dhcp_changes" = 1 ]; then
+		next_step '应用 DHCP 静态绑定'
+		dhcp_reloaded=1
+		/etc/init.d/dnsmasq reload 9>&- >&2 || abort_change 'DHCP 服务重载失败'
+	fi
 	next_step '完成联网控制配置'
 	reply_applied_policy
 }
@@ -1413,10 +1519,11 @@ case "$1" in
 		upgrade_policy >&2
 		;;
 	list)
-		printf '%s\n' '{"status":{},"connections":{},"traffic":{},"set_traffic":{"enabled":false},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":""},"save":{"revision":"","operations":[]},"apply":{"revision":"","operations":[]},"discard":{"revision":""},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
+		printf '%s\n' '{"pending":{},"status":{},"connections":{},"traffic":{},"set_traffic":{"enabled":false},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":""},"save":{"revision":"","operations":[]},"apply":{"revision":"","operations":[]},"discard":{"revision":""},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
 		;;
 	call)
 		case "$2" in
+			pending) reply_pending; exit ;;
 			connections) reply_connections; exit ;;
 			traffic) umask 077; exec ucode "$traffic_script.uc" sample ;;
 			logs) reply_logs; exit ;;
