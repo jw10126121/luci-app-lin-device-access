@@ -373,20 +373,8 @@ reply_policy_fields() {
 	reply_records "$6" "$7"
 }
 
-# Other LuCI pages only need a count, not the device list or firewall status.
-reply_pending() {
-	local operations count=0
-	operations="$(get device_access.draft.operations)"
-	if [ -n "$operations" ]; then
-		count="$(printf '%s\n' "$operations" | awk 'NF { n++ } END { print n+0 }')"
-	elif get device_access.draft.enabled >/dev/null; then
-		count=1
-	fi
-	printf '{"count":%s}\n' "$count"
-}
-
 reply_status() {
-	local line namespace
+	local line namespace mac ip replace name
 	reset_requested
 	json_set_namespace DEVICE_ACCESS_OPERATION_ namespace
 	while IFS= read -r line; do
@@ -422,19 +410,22 @@ EOF_DRAFT_PARSE
 	reply_policy_fields "$enabled" "$mode" "$whitelist" "$blacklist" "$manual_macs" "$names" "$archives" "$default_macs"
 	if [ -n "$draft_ops" ]; then
 		json_add_object draft
+		json_add_object policy
 		reply_policy_fields "$requested" "$requested_mode" "$requested_whitelist" "$requested_blacklist" \
 			"$requested_manual_macs" "$requested_names" "$requested_archives" "$requested_default_macs"
-		json_add_array operations
-		while IFS= read -r line; do
-			[ -n "$line" ] || continue
-			json_set_namespace DEVICE_ACCESS_OPERATION_
-			json_load "$line" || fail '无法读取已保存的联网控制操作'
-			copy_json '' "$namespace" object
-			json_cleanup
-			json_set_namespace "$namespace"
-		done <<EOF_DRAFT_REPLY
-$draft_ops
-EOF_DRAFT_REPLY
+		json_close_object
+		json_add_array bindings
+		while IFS="$record_tab" read -r mac ip replace name; do
+			[ -n "$mac" ] || continue
+			json_add_object ''
+			json_add_string mac "$mac"
+			json_add_string ip "$ip"
+			json_add_boolean replace "$replace"
+			json_add_string name "$name"
+			json_close_object
+		done <<EOF_DRAFT_BINDINGS
+$requested_bindings
+EOF_DRAFT_BINDINGS
 		json_close_array
 		json_close_object
 	fi
@@ -814,8 +805,8 @@ parse_records() {
 
 parse_binding() {
 	local mac ip name replace
-	json_is_a binding object || fail 'DHCP 静态绑定格式无效'
-	json_select binding
+	json_is_a "$1" object || fail 'DHCP 静态绑定格式无效'
+	json_select "$1"
 	json_is_a mac string && json_is_a ip string && json_is_a name string && json_is_a replace boolean ||
 		fail 'DHCP 静态绑定参数无效'
 	json_get_var mac mac
@@ -837,7 +828,7 @@ parse_binding() {
 plan_bindings() {
 	local config
 	config="$(uci -X show dhcp)" || fail '无法读取 DHCP 静态绑定'
-	binding_plan="$(printf '%s\n%s' "$config" "$requested_bindings" | awk -F '\t' '
+	printf '%s\n%s' "$config" "$requested_bindings" | awk -F '\t' '
 		/^dhcp\.[a-zA-Z0-9_]+=host$/ { hosts[substr($0,1,length($0)-5)]=1; next }
 		/^dhcp\.[a-zA-Z0-9_]+\.(mac|ip)=/ {
 			split($0,key,/[.=]/)
@@ -861,23 +852,8 @@ plan_bindings() {
 				section="new"
 			}
 			macs[$1]=ips[$2]="reserved"
-			print section "\t" $1 "\t" $2 "\t" $4
 		}
-	')" || fail 'DHCP 静态绑定已变化或 MAC、IP 已被使用，请刷新并更换后重试'
-}
-
-stage_bindings() {
-	local section mac ip name
-	while IFS="$record_tab" read -r section mac ip name; do
-		if [ "$section" = new ]; then
-			section="$(uci add dhcp host)" || return 1
-			section="dhcp.$section"
-			uci set "$section.mac=$mac" && uci set "$section.ip=$ip" || return 1
-		fi
-		if [ -n "$name" ]; then uci set "$section.name=$name" || return 1; fi
-	done <<EOF_BINDINGS
-$binding_plan
-EOF_BINDINGS
+	' || fail 'DHCP 静态绑定已变化或 MAC、IP 已被使用，请刷新并更换后重试'
 }
 
 reset_requested() {
@@ -893,7 +869,7 @@ reset_requested() {
 }
 
 parse_operation() {
-	local fields field keys key detail mac
+	local keys key detail
 	json_is_a title string && json_is_a details array && json_is_a patch object || fail '联网控制操作格式无效'
 	json_get_var operation_title title
 	[ -n "$operation_title" ] && validate_text "$operation_title" 1024 || fail '联网控制操作说明无效'
@@ -906,11 +882,17 @@ parse_operation() {
 	done
 	json_select ..
 	json_select patch
+	parse_policy
+	json_select ..
+}
+
+parse_policy() {
+	local fields field mac
 	json_get_keys fields
 	[ -n "$fields" ] || fail '联网控制操作缺少配置变更'
 	for field in $fields; do
 		case "$field" in
-			binding) parse_binding ;;
+			binding) parse_binding binding ;;
 			enabled)
 				json_is_a enabled boolean || fail '启用状态无效'
 				json_get_var requested enabled
@@ -961,93 +943,30 @@ parse_operation() {
 			*) fail '联网控制操作包含未知配置' ;;
 		esac
 	done
-	json_select ..
 }
 
-# jshn stores each JSON tree in its own namespace. Copy an operation
-# without changing the caller's parse position or overwriting its response.
-copy_json() {
-	local destination="$2" type="$3" name="$1" source keys key original value child_type
-	json_set_namespace "$destination" source
-	case "$type" in
-		object) json_add_object "$name" ;;
-		array) json_add_array "$name" ;;
-	esac
-	json_set_namespace "$source"
-	json_get_keys keys
-	if [ "$type" = object ] && [ -n "$keys" ]; then
-		# jshn's keys are a space-separated list of shell identifiers.
-		# shellcheck disable=SC2086
-		keys="$(printf '%s\n' $keys | LC_ALL=C sort -u)"
-	fi
-	for key in $keys; do
-		original_key "$key"
-		json_get_type child_type "$key"
-		case "$child_type" in
-			object|array)
-				json_select "$key"
-				copy_json "$original" "$destination" "$child_type"
-				json_select ..
-				;;
-			string|int|boolean|null|double)
-				json_get_var value "$key"
-				json_set_namespace "$destination"
-				"json_add_$child_type" "$original" "$value"
-				json_set_namespace "$source"
-				;;
-		esac
-	done
-	json_set_namespace "$destination"
-	"json_close_$type"
-	json_set_namespace "$source"
-}
-
-serialize_operation() (
-	local source="$JSON_PREFIX" serialized
-	json_set_namespace DEVICE_ACCESS_COPY_
-	json_init
-	json_set_namespace "$source"
-	copy_json operation DEVICE_ACCESS_COPY_ object
-	# The wrapper only holds the one operation object.
-	json_set_namespace DEVICE_ACCESS_COPY_
-	json_compact
-	serialized="$(json_dump)" || return 1
-	serialized="${serialized#*:}"
-	serialized="${serialized%?}"
-	# libubox versions differ in whether they place spaces inside the wrapper.
-	serialized="${serialized#"${serialized%%[![:space:]]*}"}"
-	printf '%s\n' "${serialized%"${serialized##*[![:space:]]}"}"
-)
-
-parse_request() {
-	local LC_ALL=C request keys key line
+# Read-only preflight. Only LuCI's session-scoped uci RPCs stage changes.
+validate_request() {
+	local LC_ALL=C request keys key
 	request="$(cat)" || fail '无法读取联网控制请求'
 	[ "${#request}" -le 65536 ] || fail '联网控制变更过多，请分批保存并应用'
 	json_load "$request" || fail '无效的联网控制请求'
 	parse_revision
 	[ "$expected_revision" = "$revision" ] || fail '联网控制配置已更新，请刷新页面后重试'
-	json_is_a operations array || fail '缺少联网控制操作，请刷新页面后重试'
 	reset_requested
-	request_ops=''
-	operation_count=0
-	json_select operations
+	json_is_a policy object && json_is_a bindings array || fail '联网控制配置格式无效'
+	json_select policy
+	parse_policy
+	json_select ..
+	json_select bindings
 	json_get_keys keys
-	for key in $keys; do
-		json_is_a "$key" object || fail '联网控制操作格式无效'
-		json_select "$key"
-		parse_operation
-		line="$(serialize_operation)" || fail '无法读取联网控制操作'
-		request_ops="$request_ops${request_ops:+$record_newline}$line"
-		operation_count=$((operation_count + 1))
-		json_select ..
-	done
+	for key in $keys; do parse_binding "$key"; done
 	json_cleanup
-	if [ -n "$draft_ops" ]; then
-		case "$request_ops" in
-			"$draft_ops"|"$draft_ops$record_newline"*) ;;
-			*) fail '已保存的联网控制步骤已更新，请刷新页面后重试' ;;
-		esac
+	if [ -n "$requested_bindings" ]; then plan_bindings; fi
+	if [ "$requested" = 1 ]; then
+		sync_approval preflight >&2 || fail '联网控制规则校验失败，请检查 LAN 接口和 LuCI 监听配置'
 	fi
+	printf '{"ok":true}\n'
 }
 
 check_clean() {
@@ -1122,80 +1041,6 @@ stage_nikki_cleanup() {
 	done
 }
 
-record_body() {
-	local line
-	while IFS= read -r line; do
-		case "$line" in
-			"$2$record_tab"*) printf '%s\n' "${line#*"$record_tab"}" ;;
-		esac
-	done <<EOF_RECORD_BODY
-$1
-EOF_RECORD_BODY
-}
-
-stage_devices() {
-	local mac section old_name new_name old_archive new_archive targets
-	targets="$(printf '%s' "$names$archives$requested_names$requested_archives" |
-		cut -f 1 | sort -u)"
-	for mac in $targets; do
-		old_name="$(record_body "$names" "$mac")"
-		new_name="$(record_body "$requested_names" "$mac")"
-		old_archive="$(record_body "$archives" "$mac")"
-		new_archive="$(record_body "$requested_archives" "$mac")"
-		[ "$old_name" != "$new_name" ] || [ "$old_archive" != "$new_archive" ] || continue
-
-		section="$(device_section "$mac")"
-		if [ -z "$new_name$new_archive" ]; then
-			delete_if_present "$section" || return 1
-			continue
-		fi
-		case " $devices " in
-			*" $mac "*) ;;
-			*)
-				uci set "$section=device" && uci set "$section.mac=$mac" || return 1
-				;;
-		esac
-		if [ "$old_name" != "$new_name" ]; then
-			if [ -n "$new_name" ]; then
-				uci set "$section.hostname=$new_name" || return 1
-			else
-				delete_if_present "$section.hostname" || return 1
-			fi
-		fi
-		if [ "$old_archive" != "$new_archive" ]; then
-			if [ -n "$new_archive" ]; then
-				uci set "$section.removed=1" &&
-				uci set "$section.archived_name=${new_archive%%"$record_tab"*}" &&
-				uci set "$section.archived_ip=${new_archive#*"$record_tab"}" || return 1
-			else
-				delete_if_present "$section.removed" &&
-				delete_if_present "$section.archived_name" &&
-				delete_if_present "$section.archived_ip" || return 1
-			fi
-		fi
-	done
-}
-
-stage_list() {
-	local mac
-	delete_if_present "$1" || return 1
-	for mac in $2; do
-		uci add_list "$1=$mac" || return 1
-	done
-}
-
-stage_snapshot() {
-	local section=device_access.main
-	stage_list "$section.whitelist" "$requested_whitelist" &&
-	stage_list "$section.blacklist" "$requested_blacklist" &&
-	stage_list "$section.default_macs" "$requested_default_macs" &&
-	stage_list "$section.manual_macs" "$requested_manual_macs" &&
-	stage_devices &&
-	uci set "$section.enabled=$requested" &&
-	uci set "$section.mode=$requested_mode" &&
-	uci set "$section.revision=$((revision + 1))"
-}
-
 cleanup() {
 	local config
 	for config in $packages; do
@@ -1213,14 +1058,8 @@ rollback() {
 		# Backups are on the same filesystem as the UCI files.
 		mv -f "$backup/$config" "/etc/config/$config" || broken=1
 	done
-	if [ "$approval_touched" = 1 ]; then
-		sync_approval || broken=1
-	fi
 	if [ "$firewall_reloaded" = 1 ]; then
 		/etc/init.d/firewall reload 9>&- || broken=1
-	fi
-	if [ "$dhcp_reloaded" = 1 ]; then
-		/etc/init.d/dnsmasq reload 9>&- || broken=1
 	fi
 	if [ "$nikki_restarted" = 1 ]; then
 		restart_nikki || broken=1
@@ -1252,9 +1091,7 @@ prepare_change() {
 	done
 
 	commits=''
-	approval_touched=0
 	firewall_reloaded=0
-	dhcp_reloaded=0
 	nikki_restarted=0
 	trap 'abort_change "联网控制操作中断"' INT TERM
 }
@@ -1262,48 +1099,6 @@ prepare_change() {
 commit_device_access() {
 	commits="$commits device_access"
 	uci commit device_access || abort_change "$1"
-}
-
-reply_applied_policy() {
-	trap - INT TERM
-	log_event INFO "${log_action}成功。"
-	policy
-	reply_status
-}
-
-save_draft() {
-	if [ -n "$requested_bindings" ]; then plan_bindings; fi
-	packages=device_access
-	check_clean device_access
-	prepare_change
-	delete_if_present device_access.draft &&
-	uci set device_access.draft=policy &&
-	uci set "device_access.draft.operations=$request_ops" &&
-	uci set "device_access.main.revision=$((revision + 1))" || abort_change '无法保存待应用的联网控制操作'
-	commit_device_access '联网控制草稿提交失败'
-	reply_applied_policy
-}
-
-discard_draft() {
-	json_load "$(cat)" || fail '无效的撤销请求'
-	parse_revision
-	flock -n 9 || fail '正在同步配置，请稍后重试'
-	policy
-	[ "$expected_revision" = "$revision" ] || fail '联网控制配置已更新，请刷新页面后重试'
-	if [ -n "$draft_ops" ]; then
-		packages=device_access
-		check_clean device_access
-		prepare_change
-		if ! uci delete device_access.draft ||
-		   ! uci set "device_access.main.revision=$((revision + 1))"; then
-			abort_change '无法撤销联网控制草稿'
-		fi
-		commit_device_access '联网控制草稿撤销提交失败'
-		trap - INT TERM
-		log_event INFO '联网控制草稿已撤销。'
-		policy
-	fi
-	reply_status
 }
 
 uci_true() {
@@ -1331,142 +1126,49 @@ sync_approval() (
 	"$approval_firewall" "$@" 8>&- 9>&-
 )
 
-changed_archives() {
-	local mac targets
-	targets="$(printf '%s' "$archives$requested_archives" | cut -f 1 | sort -u)"
-	for mac in $targets; do
-		if archive_contains "$archives" "$mac"; then
-			archive_contains "$requested_archives" "$mac" || printf '%s\n' "$mac"
-		elif archive_contains "$requested_archives" "$mac"; then
-			printf '%s\n' "$mac"
-		fi
-	done
-}
-
-apply() {
-	local config dhcp_changes=0 firewall_changes=0 reload=0 refresh=0 archive_changes current_backend include_path line
-	current_backend="$(get device_access.main.backend)"
+# procd receives config.change after both a LuCI commit and a rollback.
+# Read the current policy on every event, independent of the initiating page.
+reload_policy() {
+	local config include_path
+	log_action='同步联网控制规则'
+	exec 9>/var/lock/devices_wan_access.lock || fail '无法获取联网控制锁'
+	flock -x 9 || fail '无法获取联网控制锁'
+	check_clean device_access
+	policy
+	requested="$enabled"
+	[ "$(get device_access.main.backend)" = nft ] || requested=0
 	include_path="$(get firewall.device_access_nft.path)"
-	packages=device_access
+	packages=''
 	if [ "$legacy_firewall" = 1 ] ||
 	   { [ "$requested" = 1 ] && [ "$include_path" != "$approval_firewall" ]; } ||
-	   { [ "$requested" = 0 ] && [ -n "$include_path" ]; }; then
-		firewall_changes=1
-		reload=1
-		packages="$packages firewall"
+	   { [ "$requested" = 0 ] && [ "$include_path" = "$approval_firewall" ]; }; then
+		packages=firewall
 	fi
 	if [ "$legacy_nikki" = 1 ]; then packages="$packages nikki"; fi
-
-	if [ -n "$requested_bindings" ]; then
-		dhcp_changes=1
-		packages="$packages dhcp"
-	fi
-
-	archive_changes="$(changed_archives | tr '\n' ' ')"
-	if [ "$requested" != "$enabled" ] ||
-	   { [ "$requested" = 1 ] && [ "$current_backend" != nft ]; }; then
-		refresh=1
-		if [ "$requested" = 1 ] || [ "$current_backend" = nft ]; then reload=1; fi
-	elif [ "$requested" = 1 ] &&
-	     { [ "$requested_mode" != "$mode" ] || [ "$requested_whitelist" != "$whitelist" ] ||
-	       [ "$requested_blacklist" != "$blacklist" ] ||
-	       [ -n "$archive_changes" ] || [ "$migration" = 1 ]; }; then
-		refresh=1
-	fi
-	if [ "$requested" = 1 ] && ! nft list chain inet fw4 forward >/dev/null 2>&1; then reload=1; fi
-	if [ "$reload" = 1 ]; then refresh=1; fi
-
-	step=0
-	total_steps=$((3 + operation_count + reload + refresh + dhcp_changes))
-	if [ "$legacy_nikki" = 1 ] && [ -x /etc/init.d/nikki ]; then total_steps=$((total_steps + 1)); fi
-	next_step '检查当前配置'
-	for config in $packages; do check_clean "$config"; done
-	if [ "$dhcp_changes" = 1 ]; then plan_bindings; fi
-	if [ "$requested" = 1 ] && [ "$refresh" = 1 ]; then
-		sync_approval preflight >&2 || fail '联网控制规则校验失败，请检查 LAN 接口和 LuCI 监听配置'
-	fi
-
-	next_step '备份当前联网控制配置'
-	prepare_change
-	# Replay in the saved order into one snapshot so neither LuCI nor the
-	# firewall observes an intermediate configuration.
-	reset_requested
-	while IFS= read -r line; do
-		[ -n "$line" ] || continue
-		json_load "$line" && json_get_var operation_title title || abort_change '无法读取联网控制操作'
-		next_step "$operation_title" '正在更新联网设置'
-		parse_operation
-	done <<EOF_APPLY_OPERATIONS
-$request_ops
-EOF_APPLY_OPERATIONS
-	json_cleanup
-	if [ "$dhcp_changes" = 1 ]; then
-		stage_bindings || abort_change '无法写入 DHCP 静态绑定'
-	fi
-	stage_snapshot || abort_change '无法保存联网控制配置'
-	delete_if_present device_access.main.mac || abort_change '无法迁移旧联网控制名单'
-	delete_if_present device_access.draft || abort_change '无法清除待应用的联网控制配置'
-	uci set device_access.main.backend=nft || abort_change '无法保存联网控制规则版本'
-
-	if [ "$firewall_changes" = 1 ]; then
-		stage_firewall || abort_change '无法迁移防火墙规则'
-	fi
-	if [ "$legacy_nikki" = 1 ]; then
-		stage_nikki_cleanup || abort_change '无法清理旧版 Nikki 联网控制规则'
-	fi
-	if [ "$reload" = 1 ]; then
-		fw4 check >&2 || abort_change '防火墙规则校验失败'
-	fi
-	commit_device_access '联网控制配置提交失败'
-	if [ "$firewall_changes" = 1 ]; then
-		commits="$commits firewall"
-		uci commit firewall || abort_change '防火墙配置提交失败'
-	fi
-	if [ "$legacy_nikki" = 1 ]; then
-		commits="$commits nikki"
-		uci commit nikki || abort_change 'Nikki 旧规则清理失败'
-	fi
-
-	if [ "$dhcp_changes" = 1 ]; then
-		commits="$commits dhcp"
-		uci commit dhcp || abort_change 'DHCP 静态绑定提交失败'
-	fi
-
-	# Installing the approval table may remove fw4's flowtable even before
-	# reload. Restore firewall state on rollback if either operation fails.
-	firewall_reloaded="$reload"
-	if [ "$refresh" = 1 ] && [ "$requested" = 1 ]; then
-		next_step '更新 nftables 联网控制规则'
-		approval_touched=1
-		sync_approval update >&2 || abort_change '无法加载联网控制规则'
-	fi
-	if [ "$reload" = 1 ]; then
-		next_step '重载防火墙并检查联网控制规则'
-		/etc/init.d/firewall reload 9>&- >&2 || abort_change '防火墙重载失败'
-		if [ "$requested" = 1 ]; then
-			sync_approval >&2 || abort_change '防火墙重载后未能同步联网控制规则'
-			nft list chain inet fw4 forward >/dev/null 2>&1 || abort_change '防火墙重载后未找到转发规则'
+	if [ -n "$packages" ]; then
+		for config in $packages; do check_clean "$config"; done
+		prepare_change
+		if [ "$legacy_nikki" = 1 ]; then
+			stage_nikki_cleanup || abort_change '无法清理旧版 Nikki 联网控制规则'
+		fi
+		if [ "${packages%% *}" = firewall ]; then
+			stage_firewall && fw4 check >&2 || abort_change '防火墙规则校验失败'
+		fi
+		for config in $packages; do
+			commits="$commits $config"
+			uci commit "$config" || abort_change "$config 配置提交失败"
+		done
+		if [ "${packages%% *}" = firewall ]; then
+			firewall_reloaded=1
+			/etc/init.d/firewall reload 9>&- >&2 || abort_change '防火墙重载失败'
+		fi
+		if [ "$legacy_nikki" = 1 ] && [ -x /etc/init.d/nikki ]; then
+			nikki_restarted=1
+			restart_nikki >&2 || abort_change 'Nikki 未能重启或加载代理规则'
 		fi
 	fi
-	if [ "$legacy_nikki" = 1 ] && [ -x /etc/init.d/nikki ]; then
-		next_step '重启 Nikki 以移除旧版联网控制规则'
-		nikki_restarted=1
-		restart_nikki >&2 || abort_change 'Nikki 未能重启或加载代理规则'
-	fi
-
-	if [ "$refresh" = 1 ] && [ "$requested" = 0 ]; then
-		next_step "移除 nftables 联网控制规则"
-		approval_touched=1
-		sync_approval >&2 || abort_change "无法移除联网控制规则"
-	fi
-
-	if [ "$dhcp_changes" = 1 ]; then
-		next_step '应用 DHCP 静态绑定'
-		dhcp_reloaded=1
-		/etc/init.d/dnsmasq reload 9>&- >&2 || abort_change 'DHCP 服务重载失败'
-	fi
-	next_step '完成联网控制配置'
-	reply_applied_policy
+	sync_approval update >&2 || fail '无法同步联网控制规则，请检查配置并重新应用'
+	log_event INFO '已按 LuCI 生效配置同步联网控制规则。'
 }
 
 next_step() {
@@ -1515,15 +1217,15 @@ busy() {
 }
 
 case "$1" in
+	reload) reload_policy >&2 ;;
 	upgrade)
 		upgrade_policy >&2
 		;;
 	list)
-		printf '%s\n' '{"pending":{},"status":{},"connections":{},"traffic":{},"set_traffic":{"enabled":false},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":""},"save":{"revision":"","operations":[]},"apply":{"revision":"","operations":[]},"discard":{"revision":""},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
+		printf '%s\n' '{"status":{},"connections":{},"traffic":{},"set_traffic":{"enabled":false},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":""},"validate":{"revision":"","policy":{},"bindings":[]},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
 		;;
 	call)
 		case "$2" in
-			pending) reply_pending; exit ;;
 			connections) reply_connections; exit ;;
 			traffic) umask 077; exec ucode "$traffic_script.uc" sample ;;
 			logs) reply_logs; exit ;;
@@ -1535,21 +1237,10 @@ case "$1" in
 				policy
 				reply_status
 				;;
-			save|apply)
-				if [ "$2" = save ]; then log_action='保存联网控制草稿'; else log_action='应用联网控制配置'; fi
-				flock -n 9 || fail '正在同步配置，请稍后重试'
+			validate)
+				flock -sn 9 || fail '正在同步配置，请稍后重试'
 				policy
-				parse_request
-				if [ "$2" = save ]; then
-					[ "$operation_count" -gt 0 ] && [ "$request_ops" != "$draft_ops" ] || fail '没有需要保存的联网设置变更'
-					save_draft
-				else
-					begin_job apply '准备应用配置' '开始应用联网控制配置。'
-				fi
-				;;
-			discard)
-				log_action='撤销联网控制草稿'
-				discard_draft
+				validate_request
 				;;
 			clear_logs)
 				flock -n 9 || fail '正在同步配置，请稍后重试'

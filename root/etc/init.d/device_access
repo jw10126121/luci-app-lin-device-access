@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+USE_PROCD=1
+
+# fw4 loads the installed include at boot. No resident process is needed.
+start_service() { :; }
+
+service_triggers() {
+	procd_add_reload_trigger device_access
+}
+
+reload_service() {
+	/usr/libexec/rpcd/device_access reload || {
+		logger -t device_access '同步联网控制规则失败，请检查联网控制日志。'
+		return 1
+	}
+}

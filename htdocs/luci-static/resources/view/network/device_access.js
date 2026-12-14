@@ -5,13 +5,12 @@
 'require ui';
 'require dom';
 'require session';
-'require preload.device_access as pending';
 
 const getTraffic = rpc.declare({ object: 'device_access', method: 'traffic', reject: true });
 const setTraffic = rpc.declare({ object: 'device_access', method: 'set_traffic', params: ['enabled'], reject: true });
 const trafficIntervals = [1, 2, 3, 5];
 const trafficBackgroundGraceMs = 5000;
-const policyDraftSaveDelayMs = 250;
+const policySaveDelayMs = 250;
 const trafficSorts = { down: '下载优先', up: '上传优先', combined: '总速优先' };
 const followModes = { normal: '正常排序', pinned: '关注置顶', only: '只看关注' };
 
@@ -47,23 +46,10 @@ function trafficRates(previous, current) {
 }
 
 const getStatus = rpc.declare({ object: 'device_access', method: 'status', reject: true });
-const policyParams = ['revision', 'operations'];
-const policyFields = ['enabled', 'lists', 'mode', 'manual_macs', 'records'];
-const savePolicy = rpc.declare({
-	object: 'device_access',
-	method: 'save',
-	params: policyParams,
-	reject: true
+const validatePolicy = rpc.declare({
+	object: 'device_access', method: 'validate', params: ['revision', 'policy', 'bindings'], reject: true
 });
-const applyPolicy = rpc.declare({
-	object: 'device_access',
-	method: 'apply',
-	params: policyParams,
-	reject: true
-});
-const discardPolicy = rpc.declare({
-	object: 'device_access', method: 'discard', params: [ 'revision' ], reject: true
-});
+const revertConfig = rpc.declare({ object: 'uci', method: 'revert', params: ['config'], reject: true });
 const getResult = rpc.declare({
 	object: 'device_access',
 	method: 'result',
@@ -85,7 +71,6 @@ const saveLogSettings = rpc.declare({
 	params: [ 'days', 'kib', 'connections_interval', 'logs_interval' ], reject: true
 });
 
-const pendingLabel = '联网控制待应用';
 const networkLabels = { default: '跟随', allowed: '联网', restricted: '禁网' };
 const ruleChoices = { default: '跟随全局', whitelist: '允许联网', blacklist: '禁止联网' };
 const policyModes = {
@@ -134,69 +119,104 @@ function deviceRule(lists, mac) {
 	return lists.default.has(mac) ? 'default' : '';
 }
 
-function uciValue(value) {
-	return "'" + String(value).replace(/'/g, "'\\''") + "'";
+// Read the session view directly. rpcd merges committed data with LuCI's
+// pending deltas, including changes made on the DHCP page.
+function sessionPolicy(config) {
+	const { main } = config;
+	if (!main || !['0', '1'].includes(main.enabled))
+		throw new Error('无法读取联网控制配置，请检查权限并刷新页面。');
+	const list = value => [...macSet(L.toArray(value).flatMap(item => String(item).split(/\s+/)))].sort();
+	const mode = main.mode || 'whitelist';
+	const records = { names: {}, removed: {} };
+	for (const [id, section] of Object.entries(config)) {
+		const mac = normalizeMac(section.mac);
+		if (section['.type'] !== 'device' || !mac || id !== deviceId(mac))
+			continue;
+		if (section.hostname)
+			records.names[mac] = section.hostname;
+		if (section.removed === '1')
+			records.removed[mac] = { name: section.archived_name || '', ip: section.archived_ip || '' };
+	}
+	return {
+		enabled: main.enabled === '1', mode: ['deny', 'whitelist'].includes(mode) ? 'deny' : 'allow',
+		lists: {
+			whitelist: mode === 'blacklist' ? [] : list(main.whitelist ?? (mode === 'whitelist' ? main.mac : [])),
+			blacklist: mode === 'whitelist' ? [] : list(main.blacklist ?? (mode === 'blacklist' ? main.mac : [])),
+			default: list(main.default_macs)
+		},
+		manual_macs: list(main.manual_macs), records
+	};
 }
 
-function uciChanges(before, patch) {
-	const main = 'device_access.main';
-	const lines = [];
-	if (patch.binding && !patch.binding.replace) {
-		lines.push('uci add dhcp host');
-		for (const key of patch.binding.name ? ['mac', 'ip', 'name'] : ['mac', 'ip'])
-			lines.push(`uci set dhcp.@host[-1].${key}=${uciValue(patch.binding[key])}`);
-	}
-	if ('enabled' in patch && patch.enabled !== before.enabled)
-		lines.push('uci set ' + main + '.enabled=' + Number(patch.enabled));
-	if ('mode' in patch && patch.mode !== before.mode)
-		lines.push('uci set ' + main + '.mode=' + uciValue(patch.mode));
+function deviceId(mac) {
+	return 'device_' + mac.replace(/:/g, '');
+}
 
-	const diffList = (option, current = [], next = []) => {
-		for (const value of current.filter(item => !next.includes(item)))
-			lines.push('uci -q del_list ' + option + '=' + uciValue(value));
-		for (const value of next.filter(item => !current.includes(item)))
-			lines.push('uci add_list ' + option + '=' + uciValue(value));
-	};
-	if (patch.lists)
-		for (const list of Object.keys(ruleChoices)) {
-			const option = list === 'default' ? 'default_macs' : list;
-			diffList(main + '.' + option, before.lists?.[list], patch.lists[list]);
-		}
-	if (patch.manual_macs)
-		diffList(main + '.manual_macs', before.manual_macs, patch.manual_macs);
+function hostSections(config) {
+	return Object.values(config).filter(section => section['.type'] === 'host');
+}
 
-	const { names: oldNames = {}, removed: oldRemoved = {} } = before.records ?? {};
-	const { names = oldNames, removed = oldRemoved } = patch.records ?? {};
-	const addresses = new Set([
-		...Object.keys(oldNames), ...Object.keys(names), ...Object.keys(oldRemoved), ...Object.keys(removed)
-	]);
-	for (const mac of addresses) {
-		const nameChanged = names[mac] !== oldNames[mac];
-		const archived = Boolean(removed[mac]);
-		const archiveChanged = archived !== Boolean(oldRemoved[mac]);
-		if (!nameChanged && !archiveChanged)
-			continue;
-		const section = 'device_access.device_' + mac.replace(/:/g, '');
-		if (!names[mac] && !archived) {
-			lines.push('uci -q delete ' + section);
-			continue;
+function sameData(a, b) {
+	if (a === b) return true;
+	if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b))
+		return false;
+	const keys = Object.keys(a);
+	return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && sameData(a[key], b[key]));
+}
+
+// Never rewrite an unchanged UCI list. rpcd would emit a removal and one
+// list-add for every existing entry, even for a simple hostname edit.
+async function setOptions(id, current, options) {
+	const remove = [], values = {};
+	for (const [key, value] of Object.entries(options)) {
+		if (value == null || value === '' || (Array.isArray(value) && !value.length)) {
+			if (current[key] != null)
+				remove.push(key);
 		}
-		if (!oldNames[mac] && !oldRemoved[mac]) {
-			lines.push('uci set ' + section + '=device');
-			lines.push('uci set ' + section + '.mac=' + uciValue(mac));
-		}
-		if (nameChanged)
-			lines.push(names[mac] ? 'uci set ' + section + '.hostname=' + uciValue(names[mac])
-				: 'uci -q delete ' + section + '.hostname');
-		if (archiveChanged) {
-			lines.push(archived ? 'uci set ' + section + '.removed=1' : 'uci -q delete ' + section + '.removed');
-			const archiveIP = (removed[mac] ?? oldRemoved[mac])?.ip;
-			if (archiveIP)
-				lines.push(archived ? 'uci set ' + section + '.archived_ip=' + uciValue(archiveIP)
-					: 'uci -q delete ' + section + '.archived_ip');
-		}
+		else if (!sameData(Array.isArray(value) ? L.toArray(current[key]).slice().sort() : current[key], value))
+			values[key] = value;
 	}
-	return lines;
+	if (remove.length)
+		await uci.callDelete('device_access', id, remove);
+	if (Object.keys(values).length)
+		await uci.callSet('device_access', id, values);
+}
+
+async function stagePolicy(config, policy, revision) {
+	const { enabled, mode, lists, manual_macs, records } = policy;
+	const previous = sessionPolicy(config).records;
+	const targets = new Set([previous, records].flatMap(r => [...Object.keys(r.names), ...Object.keys(r.removed)]));
+	for (const mac of targets) {
+		const hostname = records.names[mac], archive = records.removed[mac];
+		if (hostname === previous.names[mac] && sameData(archive, previous.removed[mac]))
+			continue;
+		const id = deviceId(mac);
+		const options = { mac, hostname, removed: archive && '1', archived_name: archive?.name, archived_ip: archive?.ip };
+		if (!hostname && !archive)
+			await uci.callDelete('device_access', id);
+		else if (config[id])
+			await setOptions(id, config[id], options);
+		else
+			await uci.callAdd('device_access', 'device', id, Object.fromEntries(Object.entries(options).filter(([, v]) => v)));
+	}
+	await setOptions('main', config.main, {
+		enabled: enabled ? '1' : '0', mode, backend: 'nft', revision: String(Number(revision) + 1),
+		whitelist: lists.whitelist, blacklist: lists.blacklist, default_macs: lists.default, manual_macs, mac: null
+	});
+}
+
+function planBindings(hosts, bindings, devices) {
+	const reserved = hosts.slice();
+	return bindings.map(({ mac, ip, name, replace }) => {
+		const byMac = reserved.filter(host => hostHasMac(host, mac));
+		const byIP = reserved.filter(host => L.toArray(host.ip).includes(ip));
+		const inUse = devices.some(device => device.mac !== mac && [...device.addresses].some(addr => addr.split('/')[0] === ip));
+		const target = byMac.length === 1 && byIP.length === 1 && byMac[0] === byIP[0] && byMac[0]['.name'];
+		if (inUse || (replace ? !target : byMac.length || byIP.length))
+			throw new Error('DHCP 静态绑定已变化或 MAC、IP 已被使用，请刷新并更换后重试。');
+		reserved.push({ mac, ip });
+		return { target, values: name ? { mac, ip, name } : { mac, ip } };
+	});
 }
 
 function storedPreference(key) {
@@ -319,21 +339,6 @@ function hostHasMac(host, mac) {
 	return L.toArray(host.mac).some(entry => String(entry).trim().split(/\s+/).some(value => normalizeMac(value) === mac));
 }
 
-function withBindings(hosts, operations) {
-	const result = hosts.slice();
-	for (const { patch: { binding } } of operations) {
-		if (!binding)
-			continue;
-		const { mac, ip, name, replace } = binding;
-		const index = replace ? result.findIndex(host => hostHasMac(host, mac) && host.ip === ip) : -1;
-		if (index >= 0)
-			result[index] = { ...result[index], name };
-		else
-			result.push({ mac, ip, name });
-	}
-	return result;
-}
-
 function deviceRows({ leases, hosts, connections, online, addresses: neighbors }, listed) {
 	const devices = new Map();
 	const bindingsByDuid = new Map();
@@ -428,10 +433,10 @@ return view.extend({
 		if (this.readonly)
 			return document.createDocumentFragment();
 		this.applyButton = E('button', {
-			type: 'button', class: 'btn cbi-button cbi-button-apply important', click: () => this.submit(true)
+			type: 'button', class: 'btn cbi-button cbi-button-apply important', click: () => this.finishChanges(false)
 		}, '应用');
 		this.resetButton = E('button', {
-			type: 'button', class: 'btn cbi-button cbi-button-reset', click: () => this.handleReset()
+			type: 'button', class: 'btn cbi-button cbi-button-reset', click: () => this.finishChanges(true)
 		}, '重置');
 		this.updateFooter();
 		return E('div', { class: 'cbi-page-actions device-access-actions', 'aria-label': '联网控制操作' }, [
@@ -443,23 +448,13 @@ return view.extend({
 		if (!this.applyButton)
 			return;
 		const unsaved = this.hasUnsavedEdits();
-		this.applyButton.disabled = this.working || unsaved || !(this.state.draft || this.state.migration);
-		this.resetButton.disabled = this.working || !(this.state.draft || unsaved);
-	},
-
-	handleReset() {
-		if (this.working || this.readonly)
-			return;
-		if (this.state.draft)
-			return this.discardDraft();
-		this.resetEditor();
-		this.draw();
-		this.showApprovalNotice('已重置本页编辑。');
+		this.applyButton.disabled = this.working || unsaved || !(this.hasPending || this.state.migration);
+		this.resetButton.disabled = this.working || !(this.hasPending || unsaved);
 	},
 
 	async readDevices() {
 		const [leases, bindings, connections] = await Promise.allSettled([
-			getLeases(), uci.load('dhcp'), this.readConnections()
+			getLeases(), uci.callLoad('dhcp'), this.readConnections()
 		]);
 		const leaseData = leases.value || {};
 		const hasLeases = ['dhcp_leases4', 'dhcp_leases6', 'dhcp_leases', 'dhcp6_leases'].some(
@@ -467,7 +462,7 @@ return view.extend({
 		);
 		return {
 			leases: leaseData,
-			hosts: bindings.status === 'fulfilled' ? uci.sections('dhcp', 'host') : [],
+			hosts: bindings.status === 'fulfilled' ? hostSections(bindings.value) : [],
 			...(connections.value ?? { connections: {}, online: {}, ssids: {}, guests: {}, addresses: {}, lastConnections: {}, lastSsids: {} }),
 			connectionError: connections.status === 'rejected',
 			leaseError: !hasLeases,
@@ -485,14 +480,12 @@ return view.extend({
 	},
 
 	load() {
-		return Promise.all([waitForSync(getStatus), this.readDevices()]);
+		return Promise.all([waitForSync(getStatus), this.readDevices(), uci.callLoad('device_access'), uci.changes()]);
 	},
 
-	render([state, devices]) {
-		// LuCI caches preload modules per session, including across package upgrades.
-		const preload = session.getLocalData('preload');
-		if (Array.isArray(preload) && !preload.includes('preload.device_access'))
-			session.setLocalData('preload', [...preload, 'preload.device_access']);
+	render([state, devices, config, changes]) {
+		this.config = config;
+		this.setChanges(changes);
 		this.state = state;
 		this.devices = devices;
 		this.search = '';
@@ -517,16 +510,9 @@ return view.extend({
 		this.hasPermission = L.hasViewPermission();
 		this.readonly = !this.hasPermission || !Array.isArray(state.lists?.default);
 		this.content = E('div');
-		this.pendingButton = E('button', {
-			type: 'button', class: 'btn cbi-button device-access-control', click: () => this.showPending()
-		}, pendingLabel);
 		this.resetEditor();
 		this.draw();
 		this.scheduleOnlineRefresh();
-		if (window.location.hash === '#pending') {
-			window.history.replaceState(null, '', window.location.pathname + window.location.search);
-			this.showPending();
-		}
 		const onVisibilityChange = () => {
 			if (!this.content.isConnected) {
 				document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -556,53 +542,11 @@ return view.extend({
 		return E('div', { class: 'device-access' }, [
 			E('link', { rel: 'stylesheet', href: `${L.resource('device-access.css')}?v=${encodeURIComponent(state.installed_version || '')}` }),
 			E('div', { class: 'device-access-heading' }, [
-				E('h2', { class: 'device-access-title' }, '联网控制'), this.pendingButton
+				E('h2', { class: 'device-access-title' }, '联网控制')
 			]),
 			this.content,
 			this.renderLogs()
 		]);
-	},
-
-	updatePending() {
-		const count = this.savedOperations().length;
-		const shown = pending.update(count, () => this.showPending(), this.working);
-		this.pendingButton.hidden = !count || shown;
-		this.pendingButton.disabled = this.working;
-		this.pendingButton.textContent = `${pendingLabel}（${count} 步）`;
-	},
-
-	showPending() {
-		const { state } = this;
-		const draft = state.draft;
-		if (!draft || this.working)
-			return;
-		const policy = { ...state };
-		const operations = this.savedOperations().map(({ title, details, patch }) => {
-			const commands = uciChanges(policy, patch);
-			Object.assign(policy, patch);
-			return E('li', [
-				E('strong', [title]),
-				...details.map(detail => E('p', { class: 'da-operation-detail' }, [detail])),
-				...(commands.length ? [E('pre', { class: 'da-operation-config' }, E('code', [commands.join('\n')]))] : [])
-			]);
-		});
-		ui.showModal(pendingLabel, [
-			...(this.hasUnsavedEdits() ? [E('p', '还有修改尚未保存，请先关闭此窗口并完成保存。')] : []),
-			E('ol', { class: 'da-operation-list', 'aria-label': '已保存的操作' }, operations),
-			E('div', { class: 'button-row' }, [
-				E('button', { type: 'button', class: 'btn cbi-button', click: () => ui.hideModal() }, '关闭'),
-				...(this.readonly ? [] : [
-					E('button', {
-						type: 'button', class: 'btn cbi-button cbi-button-reset',
-						click: () => this.discardDraft(true)
-					}, '重置'),
-					E('button', {
-						type: 'button', class: 'btn cbi-button cbi-button-apply',
-						disabled: this.hasUnsavedEdits() ? '' : null, click: () => this.submit(true, true)
-					}, '应用')
-				])
-			])
-		], 'device-access-pending-modal');
 	},
 
 	showSettings() {
@@ -719,8 +663,8 @@ return view.extend({
 	async installUpdate(version, status) {
 		if (this.working || this.readonly)
 			return;
-		if (this.hasUnsavedEdits()) {
-			status.textContent = '请先处理尚未保存的联网设置，再安装更新。';
+		if (this.hasUnsavedEdits() || this.hasPending) {
+			status.textContent = '请先应用或重置联网设置，再安装更新。';
 			return;
 		}
 		if (!window.confirm(`安装插件 ${version}？安装后需要重新加载页面。`))
@@ -841,9 +785,9 @@ return view.extend({
 		return panel;
 	},
 
-	resetEditor(policy = this.state.draft ?? this.state, operations = []) {
-		window.clearTimeout(this.draftSaveTimer);
-		this.draftSaveTimer = null;
+	resetEditor(policy = sessionPolicy(this.config), operations = []) {
+		window.clearTimeout(this.saveTimer);
+		this.saveTimer = null;
 		this.enabled = policy.enabled;
 		this.mode = policyMode(policy);
 		this.selections = policyLists(policy);
@@ -870,38 +814,21 @@ return view.extend({
 		});
 	},
 
-	recordOperation(title, edit, details = [], binding = null) {
+	recordEdit(edit, binding = null) {
 		const before = this.editorPolicy();
 		edit();
-		const after = this.editorPolicy();
-		const patch = Object.fromEntries(policyFields
-			.filter(key => JSON.stringify(before[key]) !== JSON.stringify(after[key]))
-			.map(key => [key, after[key]]));
-		if (binding)
-			patch.binding = binding;
-		if (Object.keys(patch).length) {
-			this.operations.push({ title, details, patch });
+		if (binding || !sameData(before, this.editorPolicy())) {
+			this.operations.push(binding);
 			this.updateFooter();
-			window.clearTimeout(this.draftSaveTimer);
-			this.draftSaveTimer = window.setTimeout(() => {
-				this.draftSaveTimer = null;
+			window.clearTimeout(this.saveTimer);
+			this.saveTimer = window.setTimeout(() => {
+				this.saveTimer = null;
 				if (this.working)
 					this.saveAfterWork = true;
 				else
-					this.submit(false);
-			}, policyDraftSaveDelayMs);
+					this.saveEdits();
+			}, policySaveDelayMs);
 		}
-	},
-
-	savedOperations() {
-		const { draft } = this.state;
-		if (!draft)
-			return [];
-		return draft.operations ?? [{
-			title: '应用先前保存的联网控制草稿',
-			details: [],
-			patch: Object.fromEntries(policyFields.filter(key => key in draft).map(key => [key, draft[key]]))
-		}];
 	},
 
 	updateActions() {
@@ -980,12 +907,12 @@ return view.extend({
 		const count = macs.length;
 		if (!this.batchActive || this.working || this.readonly || !count)
 			return;
-		this.recordOperation(`批量修改联网设置为「${ruleChoices[action]}」（${count} 台）`, () => {
+		this.recordEdit(() => {
 			for (const mac of macs) {
 				this.configureDevice(mac);
 				this.setDeviceRule(mac, action);
 			}
-		}, macs);
+		});
 		this.setBatchActive(false);
 		this.batchStatus.textContent = `${count} 台设备已选择「${ruleChoices[action]}」，应用后生效。`;
 	},
@@ -997,8 +924,7 @@ return view.extend({
 			return;
 		if (!window.confirm(`删除 ${name || mac} 的设备配置？应用后，该设备按全局默认策略执行。`))
 			return;
-		this.recordOperation(`删除设备 ${name || mac}`, () => this.clearDevicePolicy(mac),
-			[mac, '应用后，该设备按全局默认策略执行。']);
+		this.recordEdit(() => this.clearDevicePolicy(mac));
 		this.batchSelection.delete(mac);
 		this.draw();
 		this.focusDeviceEditor(mac);
@@ -1085,7 +1011,7 @@ return view.extend({
 					return;
 				}
 				if (sameBinding && !ipInUseByOtherDevice) {
-					if (this.savedOperations().some(({ patch }) => patch.binding?.mac === mac)) {
+					if (this.bindingChanges?.bindings.some(item => item.mac === mac)) {
 						status.textContent = '此绑定已保存，请先应用或重置待应用的修改。';
 						status.hidden = false;
 						return;
@@ -1108,15 +1034,10 @@ return view.extend({
 				this.focusDeviceEditor(mac);
 				return;
 			}
-			const details = [mac, `联网设置为「${ruleChoices[rule]}」`];
-			if (editing && nameChanged)
-				details.push(`主机名改为${hostname || '自动获取'}`);
-			if (binding)
-				details.push(binding.replace ? `DHCP 静态绑定 ${ip} 的主机名改为 ${label}` : `添加 DHCP 静态绑定 ${ip}`);
 			const previous = this.editorPolicy();
 			const edits = this.operations.slice();
 			const batchSelection = this.batchActive ? this.batchSelection : null;
-			this.recordOperation(`${editing ? '编辑' : '添加'}设备 ${label}`, () => {
+			this.recordEdit(() => {
 				this.configureDevice(mac, Boolean(binding));
 				if (!editing || nameChanged) {
 					if (hostname)
@@ -1125,11 +1046,11 @@ return view.extend({
 						delete this.records.names[mac];
 				}
 				this.setDeviceRule(mac, rule);
-			}, details, binding);
+			}, binding);
 			if (this.hasUnsavedEdits()) {
 				form.inert = true;
 				status.hidden = true;
-				const saved = await this.submit(false, false, error => {
+				const saved = await this.saveEdits(error => {
 					this.resetEditor(previous, edits);
 					if (edits.length)
 						this.saveError = '请重试保存之前的修改。';
@@ -1203,10 +1124,10 @@ return view.extend({
 			'data-rule-mac': mac,
 			change: event => {
 				const rule = event.target.value;
-				this.recordOperation(`${name}选择「${ruleChoices[rule]}」`, () => {
+				this.recordEdit(() => {
 					this.configureDevice(mac);
 					this.setDeviceRule(mac, rule);
-				}, name === mac ? [] : [mac]);
+				});
 				ruleSelect.value = '';
 				this.drawTable(device);
 			}
@@ -1503,7 +1424,7 @@ return view.extend({
 		const configured = [...this.manualMacs, ...this.selections.default, ...this.selections.whitelist,
 			...this.selections.blacklist, ...Object.keys(this.records.names)];
 		const listed = configured.filter(mac => !this.records.removed[mac]);
-		this.editorHosts = withBindings(this.devices.hosts, this.savedOperations());
+		this.editorHosts = this.devices.hosts;
 		const allDevices = deviceRows({ ...this.devices, hosts: this.editorHosts }, listed);
 		this.devicesByMac = new Map(allDevices.map(device => [device.mac, device]));
 		const defaultNetwork = this.mode === 'deny' ? 'restricted' : 'allowed';
@@ -1708,7 +1629,7 @@ return view.extend({
 			type: 'checkbox',
 			change: event => {
 				const enabled = event.target.checked;
-				this.recordOperation(enabled ? '启用联网控制' : '停用联网控制', () => { this.enabled = enabled; });
+				this.recordEdit(() => { this.enabled = enabled; });
 			}
 		});
 		enabled.checked = this.enabled;
@@ -1718,7 +1639,7 @@ return view.extend({
 			class: 'cbi-input-select device-access-control',
 			change: event => {
 				const mode = event.target.value;
-				this.recordOperation(`默认模式改为${policyModes[mode].name}`, () => { this.mode = mode; });
+				this.recordEdit(() => { this.mode = mode; });
 				this.drawTable();
 			}
 		}, Object.entries(policyModes).map(([value, { label }]) => E('option', { value }, label)));
@@ -1961,14 +1882,21 @@ return view.extend({
 			]),
 			...(!this.hasPermission ? [E('div', { class: 'device-access-warning' }, '当前账号没有修改联网控制配置的权限。')] : []),
 			...(!Array.isArray(state.lists?.default) ? [E('div', { class: 'device-access-warning' }, '请更新联网控制后端后再修改配置。')] : []),
+			...(state.draft && this.config.draft && !this.readonly ? [E('div', { class: 'device-access-warning' }, [
+				'检测到旧版联网控制草稿。' + (this.hasPending || this.hasUnsavedEdits() ? '请先处理当前更改。' : '导入或删除后，点击应用生效。'),
+				...[true, false].map(restore => E('button', {
+					type: 'button', class: 'btn cbi-button', click: () => this.migrateDraft(restore),
+					disabled: this.working || this.hasPending || this.hasUnsavedEdits() ? '' : null
+				}, restore ? '导入旧草稿' : '删除旧草稿'))
+			])] : []),
 			...(state.migration ? [E('div', { class: 'device-access-warning' },
 				'联网控制规则需要更新。请核对默认模式和设备名单，访客也会按这些规则联网。确认后点击「应用」。'
 				+ (state.legacy_nikki ? '迁移时会清理插件生成的旧版 Nikki 规则，服务可用时重启一次。' : ''))] : []),
 			...(this.saveError ? [E('div', { class: 'device-access-warning', role: 'alert' }, [
-				E('span', [`自动保存失败，修改仅保留在本页。${this.saveError} `]),
+				E('span', [`自动保存失败。${this.saveError} `]),
 				E('button', {
 					type: 'button', class: 'btn cbi-button', disabled: this.working ? '' : null,
-					click: () => this.submit(false)
+					click: () => this.saveEdits()
 				}, '重试保存')
 			])] : []),
 			this.leaseError, this.bindingError, this.connectionError,
@@ -2008,7 +1936,6 @@ return view.extend({
 			])
 		]);
 		this.drawTable();
-		this.updatePending();
 		this.updateFooter();
 	},
 
@@ -2029,7 +1956,7 @@ return view.extend({
 		if (!working && this.saveAfterWork) {
 			this.saveAfterWork = false;
 			if (this.hasUnsavedEdits())
-				return this.submit(false);
+				return this.saveEdits();
 		}
 		this.updateLogControls();
 		this.draw();
@@ -2081,7 +2008,6 @@ return view.extend({
 		this.refreshing = this.refreshButton.disabled = true;
 		try {
 			await this.onlineRequest?.catch(() => {});
-			uci.unload('dhcp');
 			this.devices = await this.readDevices();
 			this.updateDeviceView();
 		}
@@ -2097,96 +2023,179 @@ return view.extend({
 		this.approvalNotice = ui.addTimeLimitedNotification(null, E('p', message), 5000, 'info');
 	},
 
-	async discardDraft(fromPending = false) {
-		if (this.working || this.readonly || !this.state.draft)
+	// A session hint is only used to determine reset scope. The actual
+	// configuration and the global indicator always come from rpcd.
+	setChanges(changes) {
+		this.changes = changes;
+		const saved = session.getLocalData('device-access-dhcp');
+		this.bindingChanges = saved?.rows?.length && changes.dhcp?.length && saved.rows.every(row =>
+			changes.dhcp.some(change => sameData(change, row))) ? saved : null;
+		if (saved && !this.bindingChanges)
+			session.setLocalData('device-access-dhcp', null);
+		this.hasPending = !!(changes.device_access?.length || this.bindingChanges);
+		ui.changes.renderChangeIndicator(changes);
+		this.updateFooter();
+	},
+
+	async finishChanges(reset) {
+		if (this.working || this.readonly || (!reset && this.hasUnsavedEdits()))
 			return;
-		if (!window.confirm('撤销已保存的草稿和本页编辑？'))
-			return;
-		if (fromPending)
-			ui.hideModal();
-		this.setWorking(true, '正在撤销联网控制草稿');
+		this.setWorking(true, '正在检查待应用的更改');
 		try {
-			this.state = checkReply(await discardPolicy(this.state.revision));
-			this.resetEditor();
-			this.showApprovalNotice('联网控制草稿已撤销。');
+			if (!reset && this.state.migration && !this.hasPending)
+				await this.stage(this.editorPolicy(), []);
+			const changes = await uci.changes();
+			if (!sameData(this.changes.device_access, changes.device_access)) {
+				ui.changes.renderChangeIndicator(changes);
+				throw new Error('联网控制更改已更新，请刷新页面后重试。');
+			}
+			this.setChanges(changes);
+			const ownDHCP = this.bindingChanges && sameData(changes.dhcp, this.bindingChanges.rows);
+			if (reset) {
+				if (this.bindingChanges && !ownDHCP) {
+					if (window.confirm('DHCP 中还有其他页面的更改，无法单独重置本次绑定。打开 LuCI 更改列表？其中的「撤销」会撤销所有页面的更改。'))
+						ui.changes.displayChanges();
+					return;
+				}
+				if (this.hasPending && !window.confirm(`重置联网控制${ownDHCP ? '和本页的 DHCP 静态绑定' : ''}的更改？`))
+					return;
+				if (ownDHCP)
+					await revertConfig('dhcp');
+				if (changes.device_access?.length)
+					await revertConfig('device_access');
+				await this.reloadEditor();
+				this.showApprovalNotice('已重置本页更改。');
+				return;
+			}
+			if (!this.hasPending)
+				return;
+			if (Object.keys(changes).some(key => changes[key].length && key !== 'device_access' && !(key === 'dhcp' && ownDHCP))) {
+				ui.changes.displayChanges();
+				return;
+			}
+			if (this.enabled && this.mode === 'deny' && ![...this.selections.whitelist].some(mac => !this.records.removed[mac]) &&
+				!window.confirm('目前没有设备设置为联网。默认禁网后仍可访问 LuCI。继续应用吗？'))
+				return;
+			if (ownDHCP)
+				await this.bindingPlan(this.bindingChanges.bindings);
+			ui.changes.apply(true);
 		}
 		catch (error) {
 			ui.addNotification(null, E('p', [error.message]), 'danger');
 		}
 		finally {
 			this.setWorking(false);
-			this.refreshLogs();
 		}
 	},
 
-	async submit(apply, fromPending = false, onSaveError) {
-		if (this.working || this.readonly || (apply && this.hasUnsavedEdits()))
-			return;
-		window.clearTimeout(this.draftSaveTimer);
-		this.draftSaveTimer = null;
-		const { state } = this;
-		if (fromPending && !state.draft)
-			return;
-		const operations = [...this.savedOperations(), ...this.operations];
-		if (apply ? !operations.length && !state.migration : !this.hasUnsavedEdits())
-			return;
-		const { enabled, mode, lists, records } = fromPending ? state.draft : this.editorPolicy();
-		if (apply && enabled && mode === 'deny' && !lists.whitelist.some(mac => !records?.removed?.[mac]) &&
-			!window.confirm('目前没有设备设置为联网。默认禁网后仍可访问 LuCI。继续应用吗？'))
-			return;
+	async reloadEditor() {
+		const [state, devices, config, changes] = await this.load();
+		this.state = state;
+		this.devices = devices;
+		this.config = config;
+		this.setChanges(changes);
+		this.resetEditor();
+	},
 
-		this.setWorking(true, apply ? '准备应用配置' : '正在保存草稿');
-		let dialog;
+	async bindingPlan(bindings) {
+		const devices = await this.readDevices();
+		if (devices.bindingError)
+			throw new Error('无法读取 DHCP 静态绑定，请刷新后重试。');
+		return planBindings(devices.hosts, bindings, deviceRows(devices, []));
+	},
+
+	async stage(policy, bindings, removeDraft = false) {
+		const [config, before, plan] = await Promise.all([
+			uci.callLoad('device_access'), uci.changes(), bindings.length ? this.bindingPlan(bindings) : []
+		]);
+		if (!sameData(sessionPolicy(config), sessionPolicy(this.config)) || config.main.revision !== this.config.main.revision ||
+			!sameData(config.draft, this.config.draft))
+			throw new Error('联网控制配置已更新，请刷新页面后重试。');
+		const update = !sameData(sessionPolicy(config), policy) || (this.state.migration && !removeDraft);
+		if (update || bindings.length) {
+			checkReply(await validatePolicy(this.state.revision, policy, bindings));
+		}
+		this.setChanges(before);
+		const previous = this.bindingChanges;
+		const written = [];
 		try {
-			if (apply) {
-				if (fromPending)
-					ui.hideModal();
-				dialog = E('dialog', { class: 'device-access-apply', 'aria-labelledby': 'da-progress-title',
-					cancel: event => event.preventDefault() }, [
-					E('h4', { id: 'da-progress-title' }, '正在应用配置'), this.progress
-				]);
-				document.body.append(dialog);
-				dialog.showModal();
-			}
-			const args = [state.revision, operations];
-			if (apply) {
-				const { job } = checkReply(await applyPolicy(...args));
-				this.state = await waitForSync(() => getResult(job), result => {
-					if (result.stage)
-						this.showProgress(result);
-				});
-				if (operations.some(operation => operation.patch.binding)) {
-					uci.unload('dhcp');
-					this.devices = await this.readDevices();
+			if (update)
+				await stagePolicy(config, policy, this.state.revision);
+			for (const { target, values } of plan) {
+				if (target) {
+					if (values.name)
+						await uci.callSet('dhcp', target, { name: values.name });
+					written.push(target);
 				}
+				else
+					written.push(await uci.callAdd('dhcp', 'host', undefined, values));
 			}
-			else {
-				this.state = checkReply(await savePolicy(...args));
+			if (removeDraft)
+				await uci.callDelete('device_access', 'draft');
+			const changes = await uci.changes();
+			if (written.length) {
+				const rows = (changes.dhcp || []).slice(before.dhcp?.length || 0).filter(row => written.includes(row[1]));
+				if (rows.length)
+					session.setLocalData('device-access-dhcp', {
+						rows: [...(previous?.rows || []), ...rows],
+						bindings: [...(previous?.bindings || []), ...bindings.map(b => ({ ...b, replace: true }))]
+					});
 			}
+			this.setChanges(changes);
+			this.config = await uci.callLoad('device_access');
+			if (written.length)
+				this.devices = await this.readDevices();
+		}
+		catch (error) {
+			// rpcd can accept an earlier write before a later call fails. Never
+			// revert a shared package automatically or hide a partial save.
+			const changes = await uci.changes();
+			this.setChanges(changes);
+			if (!sameData(before.device_access, changes.device_access) || !sameData(before.dhcp, changes.dhcp))
+				throw new Error(`部分更改已保存，请先核对 LuCI 更改列表并刷新页面。${error.message}`);
+			throw error;
+		}
+	},
+
+	async migrateDraft(restore) {
+		if (this.working || this.readonly || this.hasUnsavedEdits() || this.hasPending)
+			return;
+		const { draft } = this.state;
+		if (!window.confirm(restore ? '将旧版草稿转入 LuCI 待应用列表？' : '将删除旧版草稿加入 LuCI 待应用列表？'))
+			return;
+		this.setWorking(true, '正在处理旧版草稿');
+		try {
+			await this.stage(restore ? draft.policy : this.editorPolicy(), restore ? draft.bindings : [], true);
 			this.resetEditor();
-			const message = apply ? '联网控制配置已应用。' : '已保存，点击右上角的待应用角标查看修改。';
-			this.showApprovalNotice(message);
+		}
+		catch (error) {
+			ui.addNotification(null, E('p', [error.message]), 'danger');
+		}
+		finally {
+			this.setWorking(false);
+		}
+	},
+
+	async saveEdits(onSaveError) {
+		if (this.working || this.readonly || !this.hasUnsavedEdits())
+			return;
+		window.clearTimeout(this.saveTimer);
+		this.saveTimer = null;
+		this.setWorking(true, '正在保存到 LuCI');
+		try {
+			await this.stage(this.editorPolicy(), this.operations.filter(Boolean));
+			this.resetEditor();
+			this.showApprovalNotice('已保存，可在右上角查看 LuCI 待应用的更改。');
 			return true;
 		}
 		catch (error) {
 			if (onSaveError)
 				onSaveError(error);
-			else if (apply)
-				ui.showModal('应用失败', [
-					E('p', [error.message]),
-					E('div', { class: 'button-row' }, E('button', {
-						type: 'button', class: 'btn', click: () => ui.hideModal()
-					}, '关闭'))
-				]);
-			else {
-				this.approvalNotice?.remove();
+			else
 				this.saveError = error.message || '请重试。';
-			}
 		}
 		finally {
-			dialog?.remove();
 			this.setWorking(false);
-			this.refreshLogs();
 		}
 	}
 });

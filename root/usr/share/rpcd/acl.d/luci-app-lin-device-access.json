@@ -3,15 +3,17 @@
 		"description": "Manage device Internet access",
 		"read": {
 			"ubus": {
-				"device_access": [ "pending", "status", "connections", "traffic", "logs" ],
+				"device_access": [ "status", "connections", "traffic", "logs" ],
 				"luci-rpc": [ "getDHCPLeases" ]
 			},
-			"uci": [ "dhcp" ]
+			"uci": [ "device_access", "dhcp" ]
 		},
 		"write": {
 			"ubus": {
-				"device_access": [ "save", "apply", "discard", "result", "clear_logs", "set_traffic", "save_log_settings", "update_check", "update_start" ]
-			}
+				"device_access": [ "validate", "result", "clear_logs", "set_traffic", "save_log_settings", "update_check", "update_start" ],
+				"uci": [ "revert" ]
+			},
+			"uci": [ "device_access", "dhcp" ]
 		}
 	}
 }
