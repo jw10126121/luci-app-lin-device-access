@@ -63,6 +63,8 @@ const startUpdate = rpc.declare({
 	object: 'device_access', method: 'update_start', params: [ 'version' ], reject: true
 });
 const getLeases = rpc.declare({ object: 'luci-rpc', method: 'getDHCPLeases', reject: true });
+const getHostHints = rpc.declare({ object: 'luci-rpc', method: 'getHostHints', reject: true });
+const getInterfaces = rpc.declare({ object: 'network.interface', method: 'dump', reject: true });
 const getConnections = rpc.declare({ object: 'device_access', method: 'connections', reject: true });
 const getLogs = rpc.declare({ object: 'device_access', method: 'logs', reject: true });
 const clearLogs = rpc.declare({ object: 'device_access', method: 'clear_logs', reject: true });
@@ -205,14 +207,22 @@ async function stagePolicy(config, policy, revision) {
 	});
 }
 
+function bindingConflicts(hosts, devices, mac, ip) {
+	const byMac = hosts.filter(host => hostHasMac(host, mac));
+	const byIP = hosts.filter(host => L.toArray(host.ip).includes(ip));
+	const match = byMac.length === 1 && byIP.length === 1 && byMac[0] === byIP[0] ? byMac[0] : null;
+	// Renaming an existing host leaves all its MACs intact. New hosts still require a free IP.
+	const owners = match ? hostMacs(match) : new Set([mac]);
+	const inUse = devices.some(device => !owners.has(device.mac) && [...device.addresses].some(addr => addr.split('/')[0] === ip));
+	return { match, duplicateMac: byMac.length > 0, duplicateIP: inUse || (!match && byIP.length > 0) };
+}
+
 function planBindings(hosts, bindings, devices) {
 	const reserved = hosts.slice();
 	return bindings.map(({ mac, ip, name, replace }) => {
-		const byMac = reserved.filter(host => hostHasMac(host, mac));
-		const byIP = reserved.filter(host => L.toArray(host.ip).includes(ip));
-		const inUse = devices.some(device => device.mac !== mac && [...device.addresses].some(addr => addr.split('/')[0] === ip));
-		const target = byMac.length === 1 && byIP.length === 1 && byMac[0] === byIP[0] && byMac[0]['.name'];
-		if (inUse || (replace ? !target : byMac.length || byIP.length))
+		const { match, duplicateMac, duplicateIP } = bindingConflicts(reserved, devices, mac, ip);
+		const target = match?.['.name'];
+		if (duplicateIP || (replace ? !target : duplicateMac))
 			throw new Error('DHCP 静态绑定已变化或 MAC、IP 已被使用，请刷新并更换后重试。');
 		reserved.push({ mac, ip });
 		return { target, values: name ? { mac, ip, name } : { mac, ip } };
@@ -335,13 +345,59 @@ function addressList(addresses) {
 	return E('span', { class: 'da-ip-list' }, lines.length ? lines : '—');
 }
 
-function hostHasMac(host, mac) {
-	return L.toArray(host.mac).some(entry => String(entry).trim().split(/\s+/).some(value => normalizeMac(value) === mac));
+function hostMacs(host) {
+	return macSet(L.toArray(host.mac).flatMap(entry => String(entry).trim().split(/\s+/)));
 }
 
-function deviceRows({ leases, hosts, connections, online, addresses: neighbors }, listed) {
+function hostHasMac(host, mac) {
+	return hostMacs(host).has(mac);
+}
+
+function validIPv4(value) {
+	const parts = String(value).split('.');
+	return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+}
+
+function guestSubnets(data) {
+	const guest = data?.interface?.find(iface => iface.interface === 'guest' && iface.up);
+	return (guest?.['ipv4-address'] ?? []).filter(({ address, mask }) =>
+		validIPv4(address) && Number.isInteger(mask) && mask > 0 && mask <= 32
+	).map(({ address, mask }) => {
+		const prefix = ip => ip.split('.').reduce((n, part) => (n << 8) | Number(part), 0) & (-1 << (32 - mask));
+		const network = prefix(address);
+		const base = [24, 16, 8, 0].map(shift => (network >>> shift) & 255).join('.');
+		return { cidr: `${base}/${mask}`, contains: ip => prefix(ip) === network };
+	});
+}
+
+function cleanHostname(value) {
+	const name = typeof value === 'string' ? value.trim() : '';
+	return name === '*' || name === '-' ? '' : name;
+}
+
+async function readDiscovery() {
+	const [leases, hints] = await Promise.allSettled([getLeases(), getHostHints()]);
+	const data = {};
+	const keys = ['dhcp_leases', 'dhcp_leases4', 'dhcp6_leases', 'dhcp_leases6'];
+	const lists = keys.map(key => leases.value?.[key]).filter(Array.isArray);
+	// Ignore countdown changes, but distinguish expired (0) and unlimited (false).
+	if (lists.length)
+		data.leases = lists.flat().filter(lease => lease.expires !== 0).map(({ expires, ...lease }) => lease);
+	if (hints.value) {
+		data.hints = {};
+		for (const [key, hint] of Object.entries(hints.value)) {
+			const mac = normalizeMac(key), name = cleanHostname(hint?.name);
+			if (mac && name)
+				data.hints[mac] = name;
+		}
+	}
+	return data;
+}
+
+function deviceRows({ leases, hosts, connections, online, addresses: neighbors, hints = {} }, listed) {
 	const devices = new Map();
 	const bindingsByDuid = new Map();
+	const macsByIP = new Map();
 	function getDevice(value) {
 		const mac = normalizeMac(value);
 		if (!mac)
@@ -353,15 +409,21 @@ function deviceRows({ leases, hosts, connections, online, addresses: neighbors }
 
 	function applyBinding(device, host) {
 		device.bound = true;
-		if (typeof host.name === 'string')
-			device.bindingName ||= host.name.trim();
-		if (host.ip && host.ip !== 'ignore')
-			device.addresses.add(host.ip);
+		device.bindingName ||= cleanHostname(host.name) || cleanHostname(host.hostname);
+		for (const ip of L.toArray(host.ip)) {
+			if (!ip || ip === 'ignore')
+				continue;
+			device.addresses.add(ip);
+			if (validIPv4(ip)) {
+				if (!macsByIP.has(ip))
+					macsByIP.set(ip, new Set());
+				macsByIP.get(ip).add(device.mac);
+			}
+		}
 	}
 
 	for (const host of hosts) {
-		const macs = L.toArray(host.mac).flatMap(entry => String(entry).trim().split(/\s+/))
-			.map(normalizeMac).filter(Boolean);
+		const macs = [...hostMacs(host)];
 		for (const mac of macs)
 			applyBinding(getDevice(mac), host);
 		for (const entry of L.toArray(host.duid)) {
@@ -374,31 +436,24 @@ function deviceRows({ leases, hosts, connections, online, addresses: neighbors }
 		}
 	}
 
-	for (const key of ['dhcp_leases', 'dhcp_leases4', 'dhcp6_leases', 'dhcp_leases6']) {
-		for (const lease of Array.isArray(leases[key]) ? leases[key] : []) {
-			// rpcd-mod-luci emits false for an unlimited lease and 0 for an expired one.
-			if (lease.expires === 0)
-				continue;
-			const addresses = [lease.ipaddr, ...L.toArray(lease.ip6addrs?.length ? lease.ip6addrs : lease.ip6addr)]
-				.filter(Boolean);
-			const bindings = bindingsByDuid.get(normalizeDuid(lease.duid)) ?? [];
-			const boundMacs = new Set(bindings.flatMap(binding => binding.macs));
-			const neighborMacs = new Set(addresses.map(ip => normalizeMac(neighbors[ip.split('/')[0]])).filter(Boolean));
-			const mac = normalizeMac(lease.macaddr) || (boundMacs.size === 1 ? [...boundMacs][0] : null) ||
-				(neighborMacs.size === 1 ? [...neighborMacs][0] : null);
-			const device = getDevice(mac);
-			if (!device)
-				continue;
-			for (const { host, macs } of bindings) {
-				if (!macs.length || macs.includes(mac))
-					applyBinding(device, host);
-			}
-			const hostname = typeof lease.hostname === 'string' ? lease.hostname.trim() : '';
-			if (hostname && hostname !== '*')
-				device.leaseName ||= hostname;
-			for (const address of addresses)
-				device.addresses.add(address);
+	for (const lease of leases) {
+		const addresses = [lease.ipaddr, ...L.toArray(lease.ip6addrs?.length ? lease.ip6addrs : lease.ip6addr)]
+			.filter(Boolean);
+		const bindings = bindingsByDuid.get(normalizeDuid(lease.duid)) ?? [];
+		const boundMacs = new Set(bindings.flatMap(binding => binding.macs));
+		const neighborMacs = new Set(addresses.map(ip => normalizeMac(neighbors[ip.split('/')[0]])).filter(Boolean));
+		const mac = normalizeMac(lease.macaddr) || (boundMacs.size === 1 ? [...boundMacs][0] : null) ||
+			(neighborMacs.size === 1 ? [...neighborMacs][0] : null);
+		const device = getDevice(mac);
+		if (!device)
+			continue;
+		for (const { host, macs } of bindings) {
+			if (!macs.length || macs.includes(mac))
+				applyBinding(device, host);
 		}
+		device.leaseName ||= cleanHostname(lease.hostname);
+		for (const address of addresses)
+			device.addresses.add(address);
 	}
 
 	for (const [ip, mac] of Object.entries(neighbors)) {
@@ -420,8 +475,14 @@ function deviceRows({ leases, hosts, connections, online, addresses: neighbors }
 			getDevice(mac);
 	}
 
+	for (const [ip, macs] of macsByIP) {
+		if (macs.size > 1)
+			for (const mac of macs)
+				(devices.get(mac).sharedBindings ??= []).push({ ip, macs });
+	}
+
 	return [...devices.values()]
-		.map(({ leaseName, ...device }) => ({ ...device, name: device.bindingName || leaseName }))
+		.map(({ leaseName, ...device }) => ({ ...device, name: device.bindingName || leaseName || hints[device.mac] || '' }))
 		.sort((a, b) =>
 			Number(online[b.mac] === true) - Number(online[a.mac] === true) ||
 			(a.name || a.mac).localeCompare(b.name || b.mac) ||
@@ -453,19 +514,17 @@ return view.extend({
 	},
 
 	async readDevices() {
-		const [leases, bindings, connections] = await Promise.allSettled([
-			getLeases(), uci.callLoad('dhcp'), this.readConnections()
+		const [discovery, bindings, connections, interfaces] = await Promise.allSettled([
+			readDiscovery(), uci.callLoad('dhcp'), this.readConnections(), getInterfaces()
 		]);
-		const leaseData = leases.value || {};
-		const hasLeases = ['dhcp_leases4', 'dhcp_leases6', 'dhcp_leases', 'dhcp6_leases'].some(
-			key => Array.isArray(leaseData[key])
-		);
 		return {
-			leases: leaseData,
+			leases: discovery.value?.leases ?? [],
+			hints: discovery.value?.hints ?? {},
+			guestSubnets: guestSubnets(interfaces.value),
 			hosts: bindings.status === 'fulfilled' ? hostSections(bindings.value) : [],
 			...(connections.value ?? { connections: {}, online: {}, ssids: {}, guests: {}, addresses: {}, lastConnections: {}, lastSsids: {} }),
 			connectionError: connections.status === 'rejected',
-			leaseError: !hasLeases,
+			leaseError: !discovery.value?.leases,
 			bindingError: bindings.status === 'rejected'
 		};
 	},
@@ -949,13 +1008,27 @@ return view.extend({
 			value: initialName, placeholder: '自动获取'
 		});
 		const addBinding = E('input', { id: 'da-add-binding', type: 'checkbox' });
+		const subnets = device?.guest ? this.devices.guestSubnets : [];
+		const inSubnet = ip => !subnets.length || subnets.some(net => net.contains(ip));
+		const ranges = subnets.map(net => net.cidr).join('、');
+		const addresses = [...(device?.addresses ?? [])].map(address => address.split('/')[0]).filter(validIPv4).filter(inSubnet);
 		const ipField = E('input', {
 			id: 'da-device-ip', type: 'text', inputmode: 'decimal', autocomplete: 'off',
-			value: [...(device?.addresses ?? [])].map(address => address.split('/')[0])
-				.find(address => /^(\d{1,3}\.){3}\d{1,3}$/.test(address)) ?? '',
-			placeholder: '例如 192.168.1.100', disabled: ''
+			value: addresses.find(ip => this.devices.addresses[ip] === device.mac) ?? addresses[0] ?? '',
+			placeholder: ranges ? '请输入访客网段内的地址' : '请输入静态 IPv4 地址', disabled: ''
 		});
-		addBinding.addEventListener('change', () => { ipField.disabled = !addBinding.checked; });
+		const subnetHint = E('small', { hidden: '' });
+		const updateSubnetHint = () => {
+			ipField.disabled = !addBinding.checked;
+			subnetHint.hidden = !addBinding.checked || !device?.guest;
+			const ip = ipField.value.trim();
+			const mismatch = validIPv4(ip) && !inSubnet(ip);
+			subnetHint.classList.toggle('da-editor-error', mismatch);
+			subnetHint.textContent = !ranges ? '未读到 guest 接口的 IPv4 网段，请核对访客地址。' :
+				mismatch ? `此地址不在访客网段 ${ranges} 内，设备可能无法获得该地址。` : `访客网段 ${ranges}`;
+		};
+		addBinding.addEventListener('change', updateSubnetHint);
+		ipField.addEventListener('input', updateSubnetHint);
 		const status = E('p', { role: 'alert', class: 'da-editor-error', hidden: '' });
 		const ruleSelect = E('select', { id: 'da-fallback', class: 'device-access-control' }, this.ruleOptions());
 		ruleSelect.value = device?.rule || 'default';
@@ -989,43 +1062,38 @@ return view.extend({
 			const label = bindingName || mac;
 			let binding = null;
 			if (addBinding.checked) {
-				const validIPv4 = value => {
-					const parts = value.split('.');
-					return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
-				};
 				if (this.devices.bindingError) {
 					status.textContent = '无法读取 DHCP 静态绑定，请刷新设备列表后重试。';
 					status.hidden = false;
 					return;
 				}
-				const macBindings = this.editorHosts.filter(host => hostHasMac(host, mac));
-				const ipBindings = this.editorHosts.filter(host => L.toArray(host.ip).some(value => String(value).trim() === ip));
-				const duplicateMac = macBindings.length > 0;
-				const ipInUseByOtherDevice = [...this.devicesByMac.values()].some(known => known.mac !== mac &&
-					[...known.addresses].some(address => address.split('/')[0] === ip));
-				const sameBinding = macBindings.length === 1 && ipBindings.length === 1 && macBindings[0] === ipBindings[0];
-				const ipInUseByBinding = ipBindings.length > 0 && !sameBinding;
 				if (!validIPv4(ip)) {
 					status.textContent = '请输入有效的静态 IPv4 地址。';
 					status.hidden = false;
 					return;
 				}
-				if (sameBinding && !ipInUseByOtherDevice) {
-					if (this.bindingChanges?.bindings.some(item => item.mac === mac)) {
+				const { match, duplicateMac, duplicateIP } = bindingConflicts(this.editorHosts, [...this.devicesByMac.values()], mac, ip);
+				if (match && !duplicateIP) {
+					if (this.bindingChanges?.bindings.some(item => item.mac === mac || item.ip === ip)) {
 						status.textContent = '此绑定已保存，请先应用或重置待应用的修改。';
 						status.hidden = false;
 						return;
 					}
-					const existingName = String(macBindings[0].name || macBindings[0].hostname || mac).trim();
-					if (!window.confirm(`该 MAC 和 IP 已绑定到主机名「${existingName}」。继续将绑定主机名覆盖为「${label}」吗？`))
+					const existingName = String(match.name || match.hostname || mac).trim();
+					const count = hostMacs(match).size;
+					const shared = count > 1 ? `此修改会影响共用该绑定的 ${count} 个 MAC。` : '';
+					if (!window.confirm(`该 MAC 和 IP 已绑定到主机名「${existingName}」。${shared}继续将绑定主机名覆盖为「${label}」吗？`))
 						return;
 				}
-				else if (duplicateMac || ipInUseByOtherDevice || ipInUseByBinding) {
-					status.textContent = `${duplicateMac ? '此 MAC 已用于 DHCP 静态绑定' : ''}${duplicateMac && (ipInUseByOtherDevice || ipInUseByBinding) ? '，' : ''}${ipInUseByOtherDevice || ipInUseByBinding ? '此 IP 已被其他设备使用' : ''}，请更换后重试。`;
+				else if (duplicateMac || duplicateIP) {
+					const conflicts = [duplicateMac && '此 MAC 已用于 DHCP 静态绑定', duplicateIP && '此 IP 已被其他设备使用'];
+					status.textContent = `${conflicts.filter(Boolean).join('，')}，请更换后重试。`;
 					status.hidden = false;
 					return;
 				}
-				binding = { mac, ip, name: bindingName, replace: sameBinding };
+				if (!inSubnet(ip) && !window.confirm(`地址 ${ip} 不在访客网段 ${ranges} 内。仍要保存吗？`))
+					return;
+				binding = { mac, ip, name: bindingName, replace: !!match };
 			}
 			const rule = ruleSelect.value;
 			const nameChanged = hostname !== initialName;
@@ -1083,7 +1151,7 @@ return view.extend({
 			]),
 			...(!device || device.source === 'router' || device.source === 'manual' ? [
 				E('label', { class: 'device-access-setting-field da-binding-toggle', for: addBinding.id }, [addBinding, '同时添加到 DHCP 静态绑定']),
-				E('label', { class: 'device-access-setting-field', for: ipField.id }, ['静态 IPv4 地址', ipField])
+				E('label', { class: 'device-access-setting-field', for: ipField.id }, ['静态 IPv4 地址', ipField, subnetHint])
 			] : []),
 			E('label', { class: 'device-access-setting-field da-fallback', for: ruleSelect.id },
 				['联网设置', ruleSelect]),
@@ -1168,7 +1236,7 @@ return view.extend({
 			else
 				next.delete(mac);
 		}
-		const mode = !next.size ? 'normal' : this.followed.size ? this.followMode : 'pinned';
+		const mode = !next.size ? 'normal' : this.followCount ? this.followMode : 'pinned';
 		this.followed = followOrder(next);
 		storePreference('followed', [...next].join(','));
 		this.setFollowMode(mode);
@@ -1177,11 +1245,13 @@ return view.extend({
 	setFollowMode(mode) {
 		this.followMode = mode;
 		storePreference('follow-mode', mode);
-		this.updateFollowMenu();
 	},
 
 	updateFollowMenu() {
-		const count = this.followed.size;
+		const count = [...this.followed.keys()].filter(mac => this.devicesByMac.has(mac)).length;
+		this.followCount = count;
+		if (!count && this.followMode === 'only')
+			this.followMode = 'pinned';
 		this.followMenu.hidden = !count;
 		this.followSelect.replaceChildren(...Object.entries(followModes).map(([value, label]) =>
 			E('option', { value }, `${label} (${count})`)));
@@ -1190,6 +1260,25 @@ return view.extend({
 
 	pinRank(mac) {
 		return this.followMode === 'pinned' ? this.followed.get(mac) ?? this.followed.size : 0;
+	},
+
+	sharedBindingBadge(device) {
+		const groups = device.sharedBindings;
+		return E('button', {
+			type: 'button', class: 'da-shared-binding', 'aria-haspopup': 'dialog',
+			title: '查看绑定到同一静态 IP 的 MAC 地址',
+			click: () => ui.showModal('多个 MAC 共用静态 IP', [
+				...groups.flatMap(({ ip, macs }) => [
+					E('strong', [ip]),
+					E('ul', [...macs].map(mac => E('li', [E('code', [mac]), mac === device.mac ? '（当前行）' : '',
+						this.devices.online[mac] ? ' 在线' : ' 离线'])))
+				]),
+				E('p', '请确保同一时间只有一个 MAC 使用该 IP。每个 MAC 的联网权限和关注状态单独设置。'),
+				E('div', { class: 'right' }, E('button', {
+					type: 'button', class: 'btn cbi-button', click: () => ui.hideModal()
+				}, '关闭'))
+			])
+		}, groups.length === 1 ? `${groups[0].macs.size} 个 MAC` : '多个 MAC');
 	},
 
 	deviceTitle(device) {
@@ -1213,6 +1302,7 @@ return view.extend({
 			E('span', [
 				name || '—',
 				...(device.guest ? [E('span', { class: 'da-guest' }, ['访客'])] : []),
+				...(device.sharedBindings ? [this.sharedBindingBadge(device)] : []),
 				...(secondaryName ? [E('span', { class: 'da-dhcp-name' }, [`(${secondaryName})`])] : [])
 			])
 		]);
@@ -1299,7 +1389,7 @@ return view.extend({
 		for (const [mac, rate] of this.rates ?? []) {
 			total.down += rate.down;
 			total.up += rate.up;
-			if (this.followed.has(mac)) {
+			if (this.followed.has(mac) && this.devicesByMac.has(mac)) {
 				followed.down += rate.down;
 				followed.up += rate.up;
 			}
@@ -1419,14 +1509,15 @@ return view.extend({
 	drawTable(changedDevice) {
 		const query = normalizeMac(this.search) || this.search.trim().toLowerCase();
 		const { connections, online, ssids, guests, lastConnections, lastSsids } = this.devices;
-		const filtered = this.followMode === 'only' || query || this.presenceFilter || this.connectionFilter ||
-			this.networkFilter || this.sourceFilter;
 		const configured = [...this.manualMacs, ...this.selections.default, ...this.selections.whitelist,
 			...this.selections.blacklist, ...Object.keys(this.records.names)];
 		const listed = configured.filter(mac => !this.records.removed[mac]);
 		this.editorHosts = this.devices.hosts;
 		const allDevices = deviceRows({ ...this.devices, hosts: this.editorHosts }, listed);
 		this.devicesByMac = new Map(allDevices.map(device => [device.mac, device]));
+		this.updateFollowMenu();
+		const filtered = this.followMode === 'only' || query || this.presenceFilter || this.connectionFilter ||
+			this.networkFilter || this.sourceFilter;
 		const defaultNetwork = this.mode === 'deny' ? 'restricted' : 'allowed';
 		const devices = allDevices.map(device => {
 			const presence = online[device.mac] === true ? 'online' : 'offline';
@@ -1443,7 +1534,7 @@ return view.extend({
 				manual, manualName,
 				source: device.bound ? 'dhcp' : manual ? 'manual' : 'router',
 				name: manualName || device.name,
-				secondaryName: manualName ? device.bindingName : '',
+				secondaryName: manualName && manualName.trim().toLowerCase() !== device.bindingName.toLowerCase() ? device.bindingName : '',
 				detectedName: device.name,
 				presence, connection, ssid, rule, network,
 				guest: guests[device.mac] === true,
@@ -1481,7 +1572,7 @@ return view.extend({
 			(!this.sourceFilter || device.source === this.sourceFilter) &&
 			(!this.connectionFilter || device.connection === this.connectionFilter ||
 				(device.connection === 'wireless' && device.ssid && `ssid:${device.ssid}` === this.connectionFilter)) &&
-			[device.name, device.secondaryName, device.mac, device.ssid, device.guest ? '访客' : '', ...device.addresses]
+			[device.name, device.secondaryName, device.mac, device.ssid, device.guest ? '访客' : '', device.sharedBindings ? '多个 MAC' : '', ...device.addresses]
 				.join(' ').toLowerCase().includes(query));
 
 		if (this.sortKey || this.followMode === 'pinned') {
@@ -1749,7 +1840,6 @@ return view.extend({
 			}
 		});
 		this.followMenu = selectControl(this.followSelect);
-		this.updateFollowMenu();
 		this.trafficNotice = E('span', { class: 'da-traffic-message', role: 'status' });
 		const refresh = this.refreshButton = E('button', {
 			type: 'button',
@@ -1978,16 +2068,13 @@ return view.extend({
 	},
 
 	async refreshOnline() {
-		const request = this.onlineRequest = this.readConnections();
+		const request = this.onlineRequest = Promise.all([this.readConnections(), readDiscovery()]);
 		try {
-			const next = await request;
+			const [next, discovery] = await request;
 			if (this.working || this.refreshing || !this.content.isConnected)
 				return;
-			const changed = Object.keys(next).some(key => {
-				const current = this.devices[key];
-				return Object.keys(next[key]).length !== Object.keys(current).length ||
-					Object.keys(next[key]).some(mac => next[key][mac] !== current[mac]);
-			});
+			Object.assign(next, discovery, { leaseError: !discovery.leases });
+			const changed = Object.keys(next).some(key => !sameData(next[key], this.devices[key]));
 			Object.assign(this.devices, next, { connectionError: false });
 			this.connectionError.hidden = true;
 			if (changed)

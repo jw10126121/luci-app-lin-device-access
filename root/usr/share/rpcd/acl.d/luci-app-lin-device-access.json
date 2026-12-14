@@ -4,7 +4,8 @@
 		"read": {
 			"ubus": {
 				"device_access": [ "status", "connections", "traffic", "logs" ],
-				"luci-rpc": [ "getDHCPLeases" ]
+				"luci-rpc": [ "getDHCPLeases", "getHostHints" ],
+				"network.interface": [ "dump" ]
 			},
 			"uci": [ "device_access", "dhcp" ]
 		},

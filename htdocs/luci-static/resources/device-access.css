@@ -738,7 +738,8 @@
 	justify-content: flex-start;
 }
 .device-access .da-device-title > span { min-width: 0; text-align: left; }
-.device-access .da-guest {
+.device-access .da-guest,
+.device-access button.da-shared-binding {
 	display: inline-block;
 	margin-inline-start: .35rem;
 	padding: 0 .35rem;
@@ -751,6 +752,14 @@
 	white-space: nowrap;
 	vertical-align: middle;
 }
+.device-access button.da-shared-binding {
+	appearance: none;
+	border: 1px solid var(--da-border);
+	min-height: 0;
+	font-family: inherit;
+	cursor: pointer;
+}
+.device-access button.da-shared-binding:hover { text-decoration: underline; }
 .device-access button.da-star {
 	appearance: none;
 	display: grid;
