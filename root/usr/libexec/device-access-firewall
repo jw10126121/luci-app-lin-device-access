@@ -4,56 +4,6 @@
 # shellcheck source=/dev/null
 . /usr/share/libubox/jshn.sh
 
-mac_pattern='^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
-config=/etc/config/device_access
-
-policy_get() {
-	# An explicit path reads the committed file without staged UCI deltas.
-	uci -q get "$config.$1"
-}
-
-valid_mac() {
-	printf '%s\n' "$1" | grep -Eq "$mac_pattern"
-}
-
-read_policy() {
-	local fallback listing section mac
-	policy_mode="$(policy_get main.mode)" || policy_mode=whitelist
-	allowed=''
-	blocked=''
-	archived=''
-	case "$policy_mode" in
-		whitelist)
-			fallback="$(policy_get main.mac)"
-			allowed="$(policy_get main.whitelist)" || allowed="$fallback"
-			policy_mode=deny
-			return
-			;;
-		blacklist)
-			fallback="$(policy_get main.mac)"
-			blocked="$(policy_get main.blacklist)" || blocked="$fallback"
-			policy_mode=allow
-			return
-			;;
-		allow|deny|rules)
-			allowed="$(policy_get main.whitelist)"
-			blocked="$(policy_get main.blacklist)"
-			if [ "$policy_mode" = rules ]; then policy_mode=allow; return; fi
-			;;
-		*) return 1 ;;
-	esac
-	listing="$(uci -q show "$config")" || return 1
-	for section in $(printf '%s\n' "$listing" | sed -n 's/^device_access\.\(device_[0-9a-f]\{12\}\)=device$/\1/p'); do
-		mac="$(policy_get "$section.mac")" || return 1
-		valid_mac "$mac" || return 1
-		[ "$section" = "device_$(printf '%s' "$mac" | tr -d :)" ] || return 1
-		if [ "$(policy_get "$section.removed")" = 1 ]; then
-			archived="${archived:+$archived }$mac"
-			continue
-		fi
-	done
-}
-
 zone_devices() {
 	local key name device devices zone_keys
 	json_select zones || return 1
@@ -231,17 +181,10 @@ load_rules() (
 	nft "$@" -f "$batch"
 )
 
+# The policy helper validates and formats the MACs before emitting JSON.
 update_set() {
-	local set="$1" entries="$2" mac separator=''
-	printf 'flush set inet device_access %s\n' "$set"
-	[ -n "$entries" ] || return 0
-	printf 'add element inet device_access %s { ' "$set"
-	for mac in $entries; do
-		valid_mac "$mac" || return 1
-		printf '%s%s' "$separator" "$mac"
-		separator=', '
-	done
-	printf ' }\n'
+	[ -n "$2" ] || return 0
+	printf 'add element inet device_access %s { %s }\n' "$1" "$2"
 }
 
 read_scope() {
@@ -258,6 +201,9 @@ read_scope() {
 }
 
 set -f
+allowed=''
+blocked=''
+archived=''
 case "$1" in
 	preflight)
 		read_scope && [ -n "$lan_devices" ] || exit 1
@@ -268,12 +214,12 @@ case "$1" in
 		;;
 esac
 
-enabled="$(policy_get main.enabled)" || exit 1
-backend="$(policy_get main.backend)"
-if [ "$backend" != nft ]; then enabled=0; fi
-
+snapshot="$(ucode /usr/libexec/device-access-policy.uc)" || exit 1
+json_load "$snapshot" && json_get_var enabled enabled || exit 1
 if [ "$enabled" = 1 ]; then
-	read_policy && read_scope || exit 1
+	json_get_var policy_mode policy_mode && json_get_var allowed allowed &&
+		json_get_var blocked blocked && json_get_var archived archived || exit 1
+	read_scope || exit 1
 fi
 
 if [ "$1" = upgrade ]; then

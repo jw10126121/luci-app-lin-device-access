@@ -6,10 +6,11 @@
 'require dom';
 'require session';
 
-const getTraffic = rpc.declare({ object: 'device_access', method: 'traffic', reject: true });
+const getTraffic = rpc.declare({ object: 'device_access', method: 'traffic', nobatch: true, reject: true });
 const setTraffic = rpc.declare({ object: 'device_access', method: 'set_traffic', params: ['enabled'], reject: true });
 const trafficIntervals = [1, 2, 3, 5];
-const trafficBackgroundGraceMs = 5000;
+const trafficWaitMs = 8000;
+const trafficFailureLimit = 3;
 const policySaveDelayMs = 250;
 const trafficSorts = { down: '下载优先', up: '上传优先', combined: '总速优先' };
 const followModes = { normal: '正常排序', pinned: '关注置顶', only: '只看关注' };
@@ -70,7 +71,7 @@ const getLogs = rpc.declare({ object: 'device_access', method: 'logs', reject: t
 const clearLogs = rpc.declare({ object: 'device_access', method: 'clear_logs', reject: true });
 const saveLogSettings = rpc.declare({
 	object: 'device_access', method: 'save_log_settings',
-	params: [ 'days', 'kib', 'connections_interval', 'logs_interval' ], reject: true
+	params: [ 'days', 'kib', 'connections_interval', 'logs_interval', 'guest_dhcp' ], reject: true
 });
 
 const networkLabels = { default: '跟随', allowed: '联网', restricted: '禁网' };
@@ -227,12 +228,17 @@ function bindingConflicts(hosts, devices, nets, mac, ip) {
 	return { match, duplicateMac: byMac.length > 0, duplicateIP: inUse || (!match && byIP.length > 0) };
 }
 
-function planBindings(hosts, bindings, devices, nets) {
+const guestBindingDisabled = '访客网 DHCP 静态绑定已关闭，请在全局设置中开启。';
+
+function planBindings(hosts, bindings, devices, nets, guestDHCP = false) {
 	const reserved = hosts.slice();
 	return bindings.map(({ mac, ip, name, replace, zone, followConnection }) => {
 		if (followConnection && (!zone || devices.find(device => device.mac === mac)?.currentZone !== zone))
 			throw new Error('设备已切换网络或无法确认当前接入网络，请刷新后重新编辑。');
-		const error = addressError(nets, zone ?? subnetFor(nets, ip)?.zone, ip);
+		const network = zone ?? subnetFor(nets, ip)?.zone;
+		if (network === 'guest' && !guestDHCP)
+			throw new Error(guestBindingDisabled);
+		const error = addressError(nets, network, ip);
 		if (error)
 			throw new Error(error);
 		const { match, duplicateMac, duplicateIP } = bindingConflicts(reserved, devices, nets, mac, ip);
@@ -612,6 +618,13 @@ return view.extend({
 	},
 
 	updateFooter() {
+		if (this.policyStatus) {
+			const pending = this.hasUnsavedEdits() || this.changes.device_access?.length;
+			this.policyStatus.textContent = this.state.migration ? '联网规则需要重新应用'
+				: pending ? '列表含待应用的更改'
+				: this.state.enabled ? '当前已启用' : '联网控制未启用，设备规则暂不生效';
+			this.policyStatus.dataset.tone = this.state.enabled && !this.state.migration && !pending ? 'online' : 'unknown';
+		}
 		if (!this.applyButton)
 			return;
 		const unsaved = this.hasUnsavedEdits();
@@ -667,8 +680,7 @@ return view.extend({
 		const interval = Number(storedPreference('traffic-interval'));
 		this.trafficInterval = trafficIntervals.includes(interval) ? interval : 2;
 		this.trafficEnabled = state.traffic_enabled === true;
-		this.trafficBackgroundGrace = false;
-		this.rates = null;
+		this.resetTraffic();
 		this.working = false;
 		const legacyAutoRefresh = storedPreference('refresh-interval') === '0' ? 'off' : 'on';
 		this.autoRefresh = (storedPreference('auto-refresh') ?? legacyAutoRefresh) === 'on';
@@ -686,22 +698,11 @@ return view.extend({
 			}
 			if (!this.trafficEnabled)
 				return;
-			window.clearTimeout(this.trafficBackgroundTimer);
 			if (document.hidden) {
-				this.trafficBackgroundGrace = true;
-				this.trafficBackgroundTimer = window.setTimeout(() => {
-					this.trafficBackgroundGrace = false;
-					window.clearTimeout(this.trafficTimer);
-					this.trafficTimer = null;
-					this.trafficSample = this.rates = null;
-					this.trafficMessage = '';
-					this.updateRates();
-				}, trafficBackgroundGraceMs);
+				this.trafficSample = this.rates = null;
+				this.updateRates();
 			}
-			else {
-				this.trafficBackgroundGrace = false;
-				this.scheduleTraffic(0);
-			}
+			this.scheduleTraffic(0);
 		};
 		document.addEventListener('visibilitychange', onVisibilityChange);
 		this.scheduleTraffic(0);
@@ -719,6 +720,9 @@ return view.extend({
 		if (this.working)
 			return;
 		const { log_settings: retention, refresh_settings: intervals } = this.state;
+		const guest = E('input', { type: 'checkbox', role: 'switch', 'aria-describedby': 'da-guest-dhcp-note' });
+		guest.checked = this.state.guest_dhcp === true;
+		guest.disabled = this.readonly || typeof this.state.guest_dhcp !== 'boolean';
 		const numericSetting = (id, label, value, min, max, disabled = false) => {
 			const name = `device-access-${id}`;
 			const input = E('input', {
@@ -745,19 +749,32 @@ return view.extend({
 				const retentionChanged = days.valueAsNumber !== retention.days || kib.valueAsNumber !== retention.kib;
 				const intervalChanged = intervals &&
 					(deviceInterval.valueAsNumber !== intervals.connections || logInterval.valueAsNumber !== intervals.logs);
-				if (!retentionChanged && !intervalChanged) {
+				const guestChanged = !guest.disabled && guest.checked !== this.state.guest_dhcp;
+				if (guestChanged && !guest.checked && this.bindingChanges?.bindings.some(binding =>
+					(binding.zone ?? subnetFor(this.devices.subnets, binding.ip)?.zone) !== 'lan')) {
+					status.textContent = '请先应用或重置待处理的访客网绑定，再关闭此设置。';
+					return;
+				}
+				if (!retentionChanged && !intervalChanged && !guestChanged) {
 					ui.hideModal();
 					return;
 				}
 				const controls = [...inputs, save, cancel];
+				if (!guest.disabled) controls.push(guest);
 				for (const control of controls)
 					control.disabled = true;
 				this.setWorking(true, '正在保存设置');
 				try {
 					const args = [days.value, kib.value];
-					if (intervalChanged)
+					if (intervalChanged || guestChanged)
 						args.push(deviceInterval.value, logInterval.value);
+					if (guestChanged)
+						args.push(guest.checked);
 					const result = checkReply(await saveLogSettings(...args));
+					if (guestChanged && result.guest_dhcp !== guest.checked)
+						throw new Error('未能保存访客网设置，请更新插件后刷新页面。');
+					if (typeof result.guest_dhcp === 'boolean')
+						this.state.guest_dhcp = result.guest_dhcp;
 					this.state.log_settings = result.log_settings;
 					if (result.refresh_settings)
 						this.state.refresh_settings = result.refresh_settings;
@@ -778,6 +795,8 @@ return view.extend({
 		save.disabled = this.readonly || !retention;
 		ui.showModal('设置', [
 			E('div', { class: 'device-access-modal-settings' }, [
+				refreshSwitch(guest, '访客网 DHCP 静态绑定'),
+				E('p', { id: 'da-guest-dhcp-note' }, '关闭后仍显示访客设备，保留已有绑定。此设置不影响自动分配地址和联网权限。'),
 				E('div', { class: 'device-access-setting-fields' }, [deviceField, logField]),
 				E('p', intervals
 					? '刷新间隔保存在路由器，范围为 5–300 秒。'
@@ -916,7 +935,7 @@ return view.extend({
 				const lines = (entries || '').split('\n').filter(Boolean).reverse().map(entry => {
 					const [epoch, level, message] = entry.split('\t');
 					const time = new Date(Number(epoch) * 1000);
-					const label = level === 'ERROR' ? '错误' : '信息';
+					const label = level === 'ERROR' ? '错误' : level === 'WARN' ? '警告' : '信息';
 					return message && Number.isFinite(time.getTime()) ? `${formatTime.format(time)}  ${label}  ${message}` : entry;
 				}).join('\n');
 				if (output.textContent !== lines)
@@ -1122,11 +1141,13 @@ return view.extend({
 		const details = E('div', { class: 'da-binding-details' });
 		const followConnection = editing && !device.manual;
 		const fixedZone = followConnection ? device.currentZone : '';
+		const guestDHCP = this.state.guest_dhcp === true;
+		const guestLocked = fixedZone === 'guest' && !guestDHCP;
 		const zoneField = followConnection ? null : E('select', { id: 'da-binding-zone', disabled: '' },
-			Object.entries(zoneNames).map(([zone, label]) => E('option', { value: zone }, label)));
+			Object.entries(zoneNames).filter(([zone]) => zone === 'lan' || guestDHCP).map(([zone, label]) => E('option', { value: zone }, label)));
 		let zoneChosen = false;
 		const bindingZone = () => zoneField ? zoneField.value : fixedZone;
-		addBinding.disabled = followConnection && !fixedZone;
+		addBinding.disabled = guestLocked || (followConnection && !fixedZone);
 		const ipField = E('input', {
 			id: 'da-device-ip', type: 'text', inputmode: 'decimal', autocomplete: 'off',
 			placeholder: '请输入静态 IPv4 地址', disabled: ''
@@ -1148,7 +1169,7 @@ return view.extend({
 		const fillAddress = () => {
 			const entry = this.devicesByMac.get(normalizeMac(macField.value));
 			if (zoneField && !zoneChosen)
-				zoneField.value = entry?.currentZone || 'lan';
+				zoneField.value = guestDHCP && entry?.currentZone === 'guest' ? 'guest' : 'lan';
 			const zone = bindingZone();
 			const rows = addressDetails(entry, subnets, fixedZone);
 			details.replaceChildren(...rows.map(text => E('div', [text])));
@@ -1307,7 +1328,7 @@ return view.extend({
 			zoneField ? E('div', { class: 'da-identity-fields' }, [
 				E('label', { class: 'device-access-setting-field', for: zoneField.id }, ['绑定网络', zoneField]),
 				addressField
-			]) : fixedZone ? addressField : E('small', '无法确认当前接入网络，请在设备连上主网或访客网后刷新。'),
+			]) : guestLocked ? E('small', guestBindingDisabled) : fixedZone ? addressField : E('small', '无法确认当前接入网络，请在设备连上主网或访客网后刷新。'),
 			subnetHint,
 			E('label', { class: 'device-access-setting-field da-fallback', for: ruleSelect.id },
 				['联网设置', ruleSelect]),
@@ -1464,12 +1485,16 @@ return view.extend({
 		]);
 	},
 
-	setTrafficEnabled(enabled) {
-		this.trafficEnabled = enabled;
-		this.trafficBackgroundGrace = false;
-		window.clearTimeout(this.trafficBackgroundTimer);
+	resetTraffic() {
+		this.trafficFailures = 0;
+		this.trafficPaused = false;
 		this.trafficSample = this.rates = null;
 		this.trafficMessage = '';
+	},
+
+	setTrafficEnabled(enabled) {
+		this.trafficEnabled = enabled;
+		this.resetTraffic();
 		if (trafficSorts[this.sortKey])
 			this.sortKey = null;
 		this.draw();
@@ -1521,9 +1546,16 @@ return view.extend({
 		]);
 		this.totalRates = totals('全部合计');
 		this.followRates = totals('关注合计');
+		this.trafficRetry = E('button', {
+			type: 'button', class: 'btn cbi-button', hidden: '', click: () => {
+				this.resetTraffic();
+				this.updateRates();
+				this.scheduleTraffic(0);
+			}
+		}, '重试网速');
 		return E('div', { class: 'da-traffic-bar' }, [
 			E('div', { class: 'da-totals-group' }, [this.totalRates, this.followRates]),
-			E('div', { class: 'da-traffic-options' }, [selectControl(interval), selectControl(sort)])
+			E('div', { class: 'da-traffic-options' }, [this.trafficRetry, selectControl(interval), selectControl(sort)])
 		]);
 	},
 
@@ -1559,6 +1591,8 @@ return view.extend({
 			const active = rate?.down || rate?.up || this.devices.online[mac] || this.devices.connections[mac] === 'wireless';
 			display(nodes, this.rates && active ? rate ?? { down: 0, up: 0 } : null, false);
 		}
+		this.trafficRetry.hidden = !this.trafficPaused;
+		this.trafficRetry.disabled = this.working || !!this.trafficRequest;
 		const message = this.trafficMessage || (this.rates ? '' : '正在采样…');
 		if (this.trafficNotice.textContent !== message)
 			this.trafficNotice.title = this.trafficNotice.textContent = message;
@@ -1567,13 +1601,13 @@ return view.extend({
 	scheduleTraffic(delay = this.trafficInterval * 1000) {
 		window.clearTimeout(this.trafficTimer);
 		this.trafficTimer = null;
-		if (!this.trafficEnabled || (document.hidden && !this.trafficBackgroundGrace))
+		if (!this.trafficEnabled || document.hidden || this.trafficPaused)
 			return;
 		// Visibility and switch changes invalidate any pending response.
 		const timer = this.trafficTimer = window.setTimeout(async () => {
 			if (!this.content.isConnected)
 				return;
-			if (document.hidden && !this.trafficBackgroundGrace)
+			if (document.hidden)
 				return;
 			if (this.working) {
 				this.trafficSample = this.rates = null;
@@ -1581,10 +1615,24 @@ return view.extend({
 				this.scheduleTraffic();
 				return;
 			}
+			// Never overlap requests, even across tab switches and interval changes.
 			const baseline = this.trafficSample;
-			try {
-				const sample = checkReply(await getTraffic());
+			const watchdog = window.setTimeout(() => {
 				if (this.trafficTimer !== timer || !this.content.isConnected)
+					return;
+				this.trafficPaused = true;
+				this.trafficSample = this.rates = null;
+				this.trafficMessage = '网速请求超时，已暂停';
+				this.updateRates();
+			}, trafficWaitMs);
+			try {
+				if (this.trafficRequest) {
+					await this.trafficRequest.catch(() => {});
+					return;
+				}
+				this.trafficRequest = getTraffic().finally(() => { this.trafficRequest = null; });
+				const sample = checkReply(await this.trafficRequest);
+				if (this.trafficTimer !== timer || this.trafficPaused || !this.content.isConnected)
 					return;
 				if (sample.enabled === false) {
 					this.setTrafficEnabled(false);
@@ -1592,18 +1640,23 @@ return view.extend({
 				}
 				this.rates = trafficRates(baseline, sample);
 				this.trafficSample = sample;
+				this.trafficFailures = 0;
 				const unmapped = this.rates && Object.entries(sample.counters).some(([key, [mac, down]]) =>
 					!mac && down > (baseline.counters[key]?.[1] ?? 0));
 				this.trafficMessage = unmapped && sample.warning ? '流量分载开启，部分下载未匹配'
 					: sample.warning || (unmapped ? '部分下载流量未匹配到设备' : '');
 			}
 			catch (error) {
-				if (this.trafficTimer !== timer)
+				if (this.trafficTimer !== timer || this.trafficPaused)
 					return;
 				this.trafficSample = this.rates = null;
-				this.trafficMessage = error.message || '暂时无法读取网速。';
+				this.trafficPaused = ++this.trafficFailures >= trafficFailureLimit;
+				this.trafficMessage = this.trafficPaused ? '连续读取网速失败，已暂停' : (error.message || '暂时无法读取网速。');
 			}
 			finally {
+				window.clearTimeout(watchdog);
+				if (this.trafficPaused && this.content.isConnected)
+					this.updateRates();
 				if (this.trafficTimer === timer && this.content.isConnected)
 					this.scheduleTraffic();
 			}
@@ -1867,6 +1920,7 @@ return view.extend({
 
 	draw() {
 		const state = this.state;
+		this.policyStatus = E('span', { id: 'device-access-policy-status', class: 'device-access-pill' });
 		const manualSupported = Array.isArray(state.manual_macs);
 		const enabled = E('input', {
 			id: 'device-access-enabled',
@@ -2121,10 +2175,7 @@ return view.extend({
 				E('div', { class: 'device-access-settings-fields' }, [
 					E('div', { class: 'device-access-toolbar' }, [
 						E('label', { class: 'device-access-checkbox', for: 'device-access-enabled' }, [enabled, '启用联网控制']),
-						E('span', {
-							id: 'device-access-policy-status', class: 'device-access-pill',
-							'data-tone': state.enabled ? 'online' : 'unknown'
-						}, state.enabled ? '当前已启用' : '联网控制未启用，设备规则暂不生效')
+						this.policyStatus
 					]),
 					E('div', { class: 'da-setting' }, [
 						E('label', { for: 'device-access-mode' }, '默认模式'),
@@ -2144,7 +2195,7 @@ return view.extend({
 				}, restore ? '导入旧草稿' : '删除旧草稿'))
 			])] : []),
 			...(state.migration ? [E('div', { class: 'device-access-warning' },
-				'联网控制规则需要更新。请核对默认模式和设备名单，访客也会按这些规则联网。确认后点击「应用」。'
+				'无法确认防火墙已按列表执行联网规则。请核对默认模式和设备名单，访客也会按这些规则联网。确认后点击「应用」。'
 				+ (state.legacy_nikki ? '迁移时会清理插件生成的旧版 Nikki 规则，服务可用时重启一次。' : ''))] : []),
 			...(this.saveError ? [E('div', { class: 'device-access-warning', role: 'alert' }, [
 				E('span', [`自动保存失败。${this.saveError} `]),
@@ -2308,7 +2359,7 @@ return view.extend({
 			return;
 		this.setWorking(true, '正在检查待应用的更改');
 		try {
-			if (!reset && this.state.migration && !this.hasPending)
+			if (!reset && this.state.migration && !this.changes.device_access?.length)
 				await this.stage(this.editorPolicy(), []);
 			const changes = await uci.changes();
 			if (!sameData(this.changes.device_access, changes.device_access)) {
@@ -2367,7 +2418,7 @@ return view.extend({
 		const devices = await this.readDevices();
 		if (devices.bindingError)
 			throw new Error('无法读取 DHCP 静态绑定，请刷新后重试。');
-		return { devices, plan: planBindings(devices.hosts, bindings, deviceRows(devices, []), devices.subnets) };
+		return { devices, plan: planBindings(devices.hosts, bindings, deviceRows(devices, []), devices.subnets, this.state.guest_dhcp) };
 	},
 
 	async stage(policy, bindings, removeDraft = false) {

@@ -79,6 +79,15 @@ log_event() {
 	access_log "$@" >&2 || logger -t device_access '无法写入联网控制日志' >&2 || :
 }
 
+traffic_issue() {
+	local result='耗时过长' active='未续期' load available
+	[ "$1" = 1 ] && result='失败'
+	[ "$3" = 1 ] && active='有效'
+	read -r load _ </proc/loadavg
+	available="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)"
+	log_event WARN "实时网速采样${result}，耗时 $2 毫秒，统计计时器${active}，1 分钟平均负载 ${load:-未知}，可用内存 ${available:-未知} MiB。"
+}
+
 reply_logs() {
 	local entries
 	if [ "$1" = clear ]; then
@@ -129,8 +138,16 @@ add_refresh_settings() {
 	json_close_object
 }
 
+add_guest_setting() {
+	if [ "$(get device_access.bindings.guest)" = 1 ]; then
+		json_add_boolean guest_dhcp 1
+	else
+		json_add_boolean guest_dhcp 0
+	fi
+}
+
 save_log_settings() {
-	local days kib connections_interval logs_interval change_refresh=0
+	local days kib connections_interval logs_interval change_refresh=0 guest_dhcp=''
 	json_load "$(cat)" || fail '无法读取日志设置'
 	json_get_vars days kib
 	if ! in_range "$days" 1 30 || ! in_range "$kib" 16 48; then
@@ -145,7 +162,10 @@ save_log_settings() {
 		change_refresh=1
 	fi
 	flock -n 9 || fail '正在同步配置，请稍后重试'
-	log_action='保存刷新与日志设置'
+	if json_get_type _ guest_dhcp; then
+		json_is_a guest_dhcp boolean && json_get_var guest_dhcp guest_dhcp || fail '无效的访客网 DHCP 设置'
+	fi
+	log_action='保存全局设置'
 	packages=device_access
 	check_clean device_access
 	prepare_change
@@ -161,7 +181,15 @@ save_log_settings() {
 			abort_change '无法保存刷新间隔'
 		fi
 	fi
-	commit_device_access '无法提交刷新与日志设置'
+	if [ -n "$guest_dhcp" ]; then
+		uci set device_access.bindings=bindings && uci set "device_access.bindings.guest=$guest_dhcp" ||
+			abort_change '无法保存访客网 DHCP 设置'
+	fi
+	commit_device_access '无法提交全局设置'
+	case "$guest_dhcp" in
+		1) log_event INFO '已开启访客网 DHCP 静态绑定。' ;;
+		0) log_event INFO '已关闭访客网 DHCP 静态绑定，已有绑定保留。' ;;
+	esac
 	if [ "$change_refresh" = 1 ]; then
 		log_event INFO "已更新刷新与日志设置。连接状态每 ${connections_interval} 秒刷新，日志每 ${logs_interval} 秒刷新。日志保留 ${days} 天，最多 ${kib} KiB。"
 	else
@@ -170,6 +198,7 @@ save_log_settings() {
 	json_init
 	json_add_boolean ok 1
 	add_log_settings
+	add_guest_setting
 	if [ "$change_refresh" = 1 ]; then add_refresh_settings; fi
 	json_dump
 }
@@ -265,20 +294,24 @@ policy() {
 	case "$legacy_main_mode" in allow|deny) ;; *) migration=1 ;; esac
 	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ] ||
 	   { [ "$enabled" = 1 ] &&
-	     { [ "$(get device_access.main.backend)" != nft ] || ! policy_rules_active ||
-	       nft list set inet device_access temporary >/dev/null 2>&1; }; }; then
+	     { [ "$(get device_access.main.backend)" != nft ] || ! policy_include_active || ! policy_rules_active; }; } ||
+	   { [ "$enabled" = 0 ] && nft list table inet device_access >/dev/null 2>&1; }; then
 		migration=1
 	fi
 }
 
+policy_include_active() {
+	local section=firewall.device_access_nft
+	[ "$(get "$section")" = include ] &&
+	[ "$(get "$section.path")" = "$approval_firewall" ] &&
+	[ "$(get "$section.type" || echo script)" = script ] &&
+	{ ! get "$section.enabled" >/dev/null || uci_true "$section.enabled"; } &&
+	{ ! get "$section.fw4_compatible" >/dev/null || uci_true "$section.fw4_compatible"; }
+}
+
 policy_rules_active() {
-	nft list set inet device_access allowed >/dev/null 2>&1 &&
-	nft list set inet device_access blocked >/dev/null 2>&1 &&
-	nft list set inet device_access archived >/dev/null 2>&1 &&
-	nft list chain inet device_access prerouting >/dev/null 2>&1 &&
-	nft list chain inet device_access forward >/dev/null 2>&1 &&
-	nft list chain inet device_access lan_forward >/dev/null 2>&1 &&
-	nft list chain inet device_access guest_forward_policy >/dev/null 2>&1
+	nft -j list table inet device_access 2>/dev/null |
+		ucode /usr/libexec/device-access-policy.uc check 2>/dev/null
 }
 
 upgrade_policy() {
@@ -292,7 +325,7 @@ upgrade_policy() {
 	[ "$migration" = 1 ] || return 0
 	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ] ||
 	   [ "$(get device_access.main.backend)" != nft ] ||
-	   [ "$(get firewall.device_access_nft.path)" != "$approval_firewall" ] ||
+	   ! policy_include_active ||
 	   nft list set inet device_access temporary >/dev/null 2>&1; then
 		return 1
 	fi
@@ -406,6 +439,7 @@ EOF_DRAFT_PARSE
 	json_add_boolean legacy_nikki "$legacy_nikki"
 	if [ -n "$job" ]; then json_add_string job "$job"; fi
 	add_log_settings
+	add_guest_setting
 	add_refresh_settings
 	reply_policy_fields "$enabled" "$mode" "$whitelist" "$blacklist" "$manual_macs" "$names" "$archives" "$default_macs"
 	if [ -n "$draft_ops" ]; then
@@ -1004,6 +1038,7 @@ stage_firewall() {
 	if [ "$requested" = 1 ]; then
 		uci set firewall.device_access_nft=include &&
 		uci set firewall.device_access_nft.type=script &&
+		uci set firewall.device_access_nft.enabled=1 &&
 		uci set "firewall.device_access_nft.path=$approval_firewall" &&
 		uci set firewall.device_access_nft.fw4_compatible=1
 	else
@@ -1100,7 +1135,10 @@ sync_approval() (
 	# runs under this lock and invokes the helper without taking it again.
 	exec 8>/var/run/fw4.lock || exit 1
 	flock -x 8 || exit 1
-	"$approval_firewall" "$@" 8>&- 9>&-
+	"$approval_firewall" "$@" 8>&- 9>&- || exit 1
+	if [ "$1" = update ] && [ "$requested" = 1 ]; then
+		policy_rules_active || exit 1
+	fi
 )
 
 # procd receives config.change after both a LuCI commit and a rollback.
@@ -1117,7 +1155,7 @@ reload_policy() {
 	include_path="$(get firewall.device_access_nft.path)"
 	packages=''
 	if [ "$legacy_firewall" = 1 ] ||
-	   { [ "$requested" = 1 ] && [ "$include_path" != "$approval_firewall" ]; } ||
+	   { [ "$requested" = 1 ] && ! policy_include_active; } ||
 	   { [ "$requested" = 0 ] && [ "$include_path" = "$approval_firewall" ]; }; then
 		packages=firewall
 	fi
@@ -1194,12 +1232,13 @@ busy() {
 }
 
 case "$1" in
+	traffic_issue) traffic_issue "$2" "$3" "$4" >&2 ;;
 	reload) reload_policy >&2 ;;
 	upgrade)
 		upgrade_policy >&2
 		;;
 	list)
-		printf '%s\n' '{"status":{},"connections":{},"traffic":{},"set_traffic":{"enabled":false},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":""},"validate":{"revision":"","policy":{},"bindings":[]},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
+		printf '%s\n' '{"status":{},"connections":{},"traffic":{},"set_traffic":{"enabled":false},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":"","guest_dhcp":false},"validate":{"revision":"","policy":{},"bindings":[]},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
 		;;
 	call)
 		case "$2" in

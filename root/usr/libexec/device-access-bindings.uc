@@ -65,6 +65,7 @@ function normalize(mac) {
 
 const hosts = [], occupied = {};
 const uci = cursor();
+const guestDHCP = uci.get_all('/etc/config/device_access')?.bindings?.guest === '1';
 if (!uci.load('dhcp'))
 	reject('无法读取 DHCP 静态绑定。');
 uci.foreach('dhcp', 'host', host => {
@@ -95,6 +96,8 @@ function check(mac, ip, rename, zone) {
 	let net = subnet(ip), n = ipv4(ip);
 	if (!net || (zone != 'auto' && net.zone != zone))
 		reject('地址不在所选网段内或网段重叠，请刷新并更换。');
+	if (net.zone == 'guest' && !guestDHCP)
+		reject('访客网 DHCP 静态绑定已关闭，请在全局设置中开启。');
 	if (n == net.start || n == net.end || length(filter(nets, item => item.address == ip)))
 		reject('不能绑定路由器接口、网络地址或广播地址，请更换。');
 

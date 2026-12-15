@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import { cursor } from 'uci';
 
 const runtime = '/var/run/device-access-traffic';
-const timeout = 30;
+const timeout = 12;
 const cacheTTL = 0.75; // Below the fastest selectable interval (1 second).
 
 function uptime() {
@@ -188,6 +188,21 @@ function renew() {
 		die('无法更新网速计时器');
 }
 
+// Reserve a log entry under the sampling lock, but release it before
+// writing the persistent log. All browsers share the timestamp in RAM.
+function diagnostic(start, failed) {
+	let now = uptime();
+	if (!failed && now - start < 2)
+		return;
+	let path = runtime + '.diagnosed';
+	let last = fs.readfile(path);
+	if (last && now - +last < 300)
+		return;
+	if (fs.writefile(path, '' + now))
+		return sprintf('/usr/libexec/rpcd/device_access traffic_issue %d %d %d',
+			failed ? 1 : 0, int((now - start) * 1000), remaining() > 0 ? 1 : 0);
+}
+
 function request() {
 	let uci = cursor();
 	let config = uci.get_all('firewall', 'device_access_traffic');
@@ -217,15 +232,21 @@ try {
 	if (action == 'watch')
 		watch();
 	else if (action == 'sample') {
+		let start = uptime();
 		let guard = lock();
-		let result;
+		let result, failure;
 		try { result = request(); }
-		catch (e) {
+		catch (e) { failure = e; }
+		let report = diagnostic(start, !!failure);
+		if (failure) {
 			// Retry from a fresh ruleset on the next poll.
-			stop();
-			die(e.message);
+			try { stop(); } catch (cleanup) { warn(cleanup.message, '\n'); }
 		}
 		guard.close();
+		if (report)
+			system(report);
+		if (failure)
+			die(failure.message);
 		delete result.checked;
 		print(result, '\n');
 	}

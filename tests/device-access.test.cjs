@@ -91,13 +91,13 @@ test('cached addresses stay display-only and never follow a device onto another 
 
 test('discovered device bindings follow the live connection and reject stale edits', () => {
 	const binding = { ...guest, followConnection: true };
-	const plan = device => planBindings([lan], [binding], [device], subnets);
+	const plan = device => planBindings([lan], [binding], [device], subnets, true);
 	const hosts = [lan];
 	assert.deepEqual(plan(row('guest', { hosts })), [{ target: undefined, values: { mac, ip: guest.ip } }]);
 	for (const device of [row('lan', { hosts }), row('', { hosts }), row('guest', { hosts, online: {} })])
 		assert.throws(() => plan(device), /接入网络/);
 	assert.throws(() => planBindings([], [binding], [], subnets), /接入网络/);
-	assert.throws(() => planBindings([], [{ ...binding, ip: lan.ip }], [row('guest')], subnets), /所选网段/);
+	assert.throws(() => planBindings([], [{ ...binding, ip: lan.ip }], [row('guest')], subnets, true), /所选网段/);
 	assert.equal(planBindings([], [{ ...lan, followConnection: true }], [row('lan')], subnets)[0].values.ip, lan.ip);
 });
 
@@ -110,14 +110,14 @@ test('manual registration stays separate from naming a device or setting its rul
 	view.configureDevice(mac, true);
 	view.configureDevice(mac);
 	assert.equal(view.manualMacs.has(mac), true);
-	assert.equal(planBindings([], [guest], [row('lan')], subnets)[0].values.ip, guest.ip);
+	assert.equal(planBindings([], [guest], [row('lan')], subnets, true)[0].values.ip, guest.ip);
 });
 
 test('one MAC may reserve disjoint subnets, including in the same pending batch', () => {
-	assert.equal(planBindings([], [lan, guest], [], subnets).length, 2);
+	assert.equal(planBindings([], [lan, guest], [], subnets, true).length, 2);
 	assert.throws(() => planBindings([lan], [{ ...lan, ip: '192.168.0.91' }], [], subnets));
-	assert.throws(() => planBindings([lan], [guest], [], subnets.slice(1)));
-	assert.throws(() => planBindings([], [guest, { ...guest, mac: other }], [], subnets));
+	assert.throws(() => planBindings([lan], [guest], [], subnets.slice(1), true));
+	assert.throws(() => planBindings([], [guest, { ...guest, mac: other }], [], subnets, true));
 	assert.throws(() => planBindings([], [lan], [{ mac: other, addresses: [lan.ip] }], subnets));
 });
 
@@ -132,14 +132,14 @@ test('shared reservation rename requires an exact match and targets only that se
 
 test('subnet checks use actual masks and reject ambiguous networks and reserved addresses', () => {
 	for (const last of [127, 128, 129, 255])
-		assert.throws(() => planBindings([], [{ ...guest, ip: `192.168.9.${last}` }], [], subnets));
+		assert.throws(() => planBindings([], [{ ...guest, ip: `192.168.9.${last}` }], [], subnets, true));
 	const overlap = interfaceSubnets({ interface: [iface('lan', '192.168.9.1', 24)] });
-	assert.throws(() => planBindings([], [guest], [], subnets.concat(overlap)));
+	assert.throws(() => planBindings([], [guest], [], subnets.concat(overlap), true));
 	assert.throws(() => planBindings([], [{ ...guest, zone: 'lan' }], [], subnets));
 });
 
 // Capture the editor controls and callbacks without a browser or an active LuCI session.
-function manualEditor(device) {
+function manualEditor(device, guestDHCP = true, manual = true) {
 	const fields = {}, events = [];
 	function element(tag, attrs, children) {
 		const node = { ...attrs, textContent: children, classList: { toggle() {} }, replaceChildren() {},
@@ -153,11 +153,11 @@ function manualEditor(device) {
 	const ui = { showModal() {}, hideModal() { events.push('close'); } };
 	const view = new Function('rpc', 'view', 'E', 'ui', source)({ declare() {} }, { extend: methods => methods }, element, ui);
 	Object.assign(view, {
-		devices: { subnets }, devicesByMac: new Map([[mac, device]]), editorHosts: [], operations: [],
+		state: { guest_dhcp: guestDHCP }, devices: { subnets }, devicesByMac: new Map([[mac, device]]), editorHosts: [], operations: [],
 		editorPolicy() {}, recordEdit(edit, binding) { this.operations.push(binding); }, resetEditor() { this.operations = []; },
 		focusDeviceEditor() {}, refreshDevices() { events.push('refresh'); }
 	});
-	view.showDevicePolicy({ device: { ...device, manual: true } });
+	view.showDevicePolicy({ device: { ...device, manual } });
 	return { view, fields, events, zone: fields['da-binding-zone'], ip: fields['da-device-ip'] };
 }
 
@@ -213,4 +213,106 @@ test('a delayed device refresh cannot undo a reset or a newer save', async () =>
 	await refreshing;
 	assert.equal(view.devices, reset);
 	assert.equal(view.refreshButton.disabled, false);
+});
+
+test('pending policy and stale firewall do not show a green enabled status', () => {
+	const view = new Function('rpc', 'view', source)({ declare() {} }, { extend: methods => methods });
+	const status = { dataset: {} };
+	Object.assign(view, { policyStatus: status, applyButton: {}, resetButton: {}, state: { enabled: true },
+		operations: [], changes: {}, working: false, hasPending: false });
+	view.updateFooter();
+	assert.equal(status.dataset.tone, 'online');
+	assert.equal(view.applyButton.disabled, true);
+	view.changes.device_access = [['set', 'main', 'mode', 'deny']];
+	view.updateFooter();
+	assert.match(status.textContent, /待应用/);
+	assert.equal(status.dataset.tone, 'unknown');
+	view.changes = {};
+	view.state.migration = true;
+	view.updateFooter();
+	assert.match(status.textContent, /重新应用/);
+	assert.equal(status.dataset.tone, 'unknown');
+	assert.equal(view.applyButton.disabled, false);
+});
+
+test('guest reservations require opt-in even for imports and renames, without hiding existing addresses', () => {
+	const host = { ...guest, '.name': 'guestPhone' };
+	for (const binding of [guest, { mac, ip: guest.ip }, { ...guest, replace: true, name: 'new' }])
+		assert.throws(() => planBindings([host], [binding], [], subnets), /访客网 DHCP 静态绑定已关闭/);
+	assert.equal(planBindings([host], [lan], [], subnets)[0].values.ip, lan.ip);
+	assert.equal(row('guest').bindingIP, guest.ip);
+	assert.equal(manualEditor(row('guest'), false).zone.value, 'lan');
+	for (const enabled of [true, false]) {
+		const { fields } = manualEditor(row('guest'), enabled, false);
+		assert.equal(fields['da-add-binding'].disabled, !enabled);
+	}
+});
+
+// Drive the real poller without waiting for browser timers or a live router.
+function trafficView(sample) {
+	const timers = new Map(), document = { hidden: false };
+	let id = 0;
+	const window = {
+		setTimeout(fn, delay) { timers.set(++id, { fn, delay }); return id; },
+		clearTimeout(key) { timers.delete(key); }
+	};
+	const rpc = { declare: config => config.method === 'traffic' ? sample : undefined };
+	const view = new Function('rpc', 'view', 'window', 'document', source)(rpc, { extend: m => m }, window, document);
+	Object.assign(view, { content: { isConnected: true }, trafficEnabled: true, trafficInterval: 2, updateRates() {} });
+	view.resetTraffic();
+	view.scheduleTraffic(0);
+	function tick(delay) {
+		const [key, task] = [...timers].find(([, timer]) => timer.delay === delay) ?? [];
+		assert.ok(task, `missing ${delay}ms timer`);
+		timers.delete(key);
+		return task.fn();
+	}
+	return { view, document, timers, tick };
+}
+
+test('consecutive errors pause traffic, while a successful retry clears failures', async () => {
+	let fail = true;
+	const { view, tick, timers } = trafficView(async () => ({ ok: !fail, counters: {}, time: 1 }));
+	await tick(0);
+	await tick(2000);
+	assert.equal(view.trafficPaused, false);
+	fail = false;
+	await tick(2000);
+	assert.equal(view.trafficFailures, 0);
+	fail = true;
+	for (let i = 0; i < 3; i++) await tick(2000);
+	assert.equal(view.trafficPaused, true);
+	assert.equal(timers.size, 0);
+	assert.equal(view.trafficSample, null);
+	view.resetTraffic();
+	view.scheduleTraffic(0);
+	fail = false;
+	await tick(0);
+	assert.equal(view.trafficSample.time, 1);
+});
+
+test('hidden pages stop polling and a slow reply cannot overlap a retry or disable traffic', async () => {
+	let finish, requests = 0;
+	const { view, document, tick, timers } = trafficView(() => new Promise(resolve => { requests++; finish = resolve; }));
+	document.hidden = true;
+	view.scheduleTraffic(0);
+	assert.equal(timers.size, 0);
+	document.hidden = false;
+	view.scheduleTraffic(0);
+	const pending = tick(0);
+	document.hidden = true;
+	view.scheduleTraffic(0);
+	document.hidden = false;
+	view.scheduleTraffic(0);
+	const resumed = tick(0);
+	assert.equal(requests, 1);
+	tick(8000);
+	assert.equal(view.trafficPaused, false);
+	tick(8000);
+	assert.equal(view.trafficPaused, true);
+	finish({ ok: true, enabled: false });
+	await Promise.all([pending, resumed]);
+	assert.equal(view.trafficEnabled, true);
+	assert.equal(view.trafficRequest, null);
+	assert.equal(timers.size, 0);
 });
