@@ -38,7 +38,22 @@ access_log() (
 	if [ "$#" = 0 ] && [ ! -s "$event_log" ]; then exit 0; fi
 	mkdir -p "$event_dir" || exit 1
 	exec 8>/var/lock/device_access_log.lock || exit 1
-	flock -x 8 || exit 1
+	if [ "$1" = health ]; then
+		# Never hold up the observer or a timer for an occupied event log.
+		flock -xn 8 || exit 1
+		shift
+	elif [ "$1" = mismatch ]; then
+		local last uptime stamp=/var/run/device-access-mismatch
+		flock -xn 8 || exit 0
+		read -r uptime _ </proc/uptime
+		if [ -r "$stamp" ] && read -r last <"$stamp" && [ "$((${uptime%%.*} - last))" -lt 300 ]; then
+			exit 0
+		fi
+		printf '%s\n' "${uptime%%.*}" >"$stamp"
+		shift
+	else
+		flock -x 8 || exit 1
+	fi
 	if [ "$1" = clear ]; then
 		rm -f "$event_log"
 		exit $?
@@ -80,12 +95,28 @@ log_event() {
 }
 
 traffic_issue() {
-	local result='耗时过长' active='未续期' load available
+	local result='耗时过长' active='无有效期限' load available
 	[ "$1" = 1 ] && result='失败'
-	[ "$3" = 1 ] && active='有效'
+	[ "$3" = 1 ] && active='未到期'
 	read -r load _ </proc/loadavg
 	available="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)"
-	log_event WARN "实时网速采样${result}，耗时 $2 毫秒，统计计时器${active}，1 分钟平均负载 ${load:-未知}，可用内存 ${available:-未知} MiB。"
+	log_event WARN "实时网速采样${result}，耗时 $2 毫秒，统计${active}，1 分钟平均负载 ${load:-未知}，可用内存 ${available:-未知} MiB。"
+}
+
+log_context() {
+	local reason="$1" uptime version="$2" control='未知' speed='已关闭' rev
+	read -r uptime _ </proc/uptime
+	case "$(get /etc/config/device_access.main.enabled)" in
+		0) control='已关闭' ;;
+		1) case "$(get /etc/config/device_access.main.mode)" in
+			deny|whitelist) control='已开启，默认禁网' ;;
+			allow|blacklist|rules) control='已开启，默认联网' ;;
+			*) control='已开启' ;;
+		esac ;;
+	esac
+	rev="$(get /etc/config/device_access.main.revision)"
+	traffic_enabled && speed='已开启'
+	log_event INFO "${reason}${version:+（$version）}。开机 ${uptime%%.*} 秒，配置版本 ${rev:-未知}，联网控制${control}，实时网速开关${speed}。"
 }
 
 reply_logs() {
@@ -292,10 +323,20 @@ policy() {
 	done
 	migration=0
 	case "$legacy_main_mode" in allow|deny) ;; *) migration=1 ;; esac
-	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ] ||
-	   { [ "$enabled" = 1 ] &&
-	     { [ "$(get device_access.main.backend)" != nft ] || ! policy_include_active || ! policy_rules_active; }; } ||
-	   { [ "$enabled" = 0 ] && nft list table inet device_access >/dev/null 2>&1; }; then
+	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ]; then
+		migration=1
+	elif [ "$enabled" = 1 ]; then
+		if [ "$(get device_access.main.backend)" != nft ] || ! policy_include_active; then
+			migration=1
+		elif ! policy_rules_active; then
+			migration=1
+			# Only log an observed failure during a status read. A reload is
+			# expected to see the previous rules until it applies the new ones.
+			if [ "$1" = status ]; then
+				access_log mismatch WARN "状态检查未能确认运行规则与生效配置一致（配置版本 $revision）。请检查规则及防火墙是否正在重载。" >&2 || :
+			fi
+		fi
+	elif nft list table inet device_access >/dev/null 2>&1; then
 		migration=1
 	fi
 }
@@ -1024,6 +1065,12 @@ set_traffic() {
 		uci -q revert "$section"
 		fail '无法保存网速统计设置'
 	fi
+	exec 7>&- 8>&- 9>&-
+	if [ "$enable" = 1 ]; then
+		log_event INFO '已开启实时网速开关，收到请求后才开始统计。'
+	else
+		log_event INFO '已关闭实时网速开关，已清理临时统计规则。'
+	fi
 	json_init
 	json_add_boolean ok 1
 	json_add_boolean enabled "$enable"
@@ -1183,7 +1230,7 @@ reload_policy() {
 		fi
 	fi
 	sync_approval update >&2 || fail '无法同步联网控制规则，请检查配置并重新应用'
-	log_event INFO '已按 LuCI 生效配置同步联网控制规则。'
+	log_context '已按生效配置同步联网控制规则'
 }
 
 next_step() {
@@ -1232,6 +1279,13 @@ busy() {
 }
 
 case "$1" in
+	installed) log_context '已执行安装脚本' "$2" ;;
+	boot)
+		. /usr/libexec/device-access-update.sh
+		detect_update_format && version="$(read_installed_version)"
+		log_context '路由器开机启动联网控制服务' "$version"
+		;;
+	health) access_log health "$2" "$3" || logger -t device_access "$2 $3" ;;
 	traffic_issue) traffic_issue "$2" "$3" "$4" >&2 ;;
 	reload) reload_policy >&2 ;;
 	upgrade)
@@ -1250,7 +1304,7 @@ case "$1" in
 		case "$2" in
 			status)
 				if ! flock -sn 9; then busy; exit; fi
-				policy
+				policy status
 				reply_status
 				;;
 			validate)

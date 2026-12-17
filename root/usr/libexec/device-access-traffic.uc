@@ -156,6 +156,18 @@ function stop() {
 	fs.unlink(runtime + '.json');
 }
 
+// Record completed idle cleanups, never individual requests. Reserve the
+// timestamp under the statistics lock, then log only after releasing it.
+function idleReport(failed) {
+	let path = runtime + (failed ? '.cleanup-error' : '.cleanup');
+	let now = uptime(), last = fs.readfile(path);
+	if (last && now - +last < (failed ? 300 : 1800))
+		return;
+	if (fs.writefile(path, '' + now))
+		return ['/usr/libexec/rpcd/device_access', 'health', failed ? 'WARN' : 'INFO',
+			failed ? '实时网速到期，清理临时统计规则失败。' : '实时网速请求已停止，已到期清理临时统计规则。'];
+}
+
 // One sleeping timer per router. It rechecks the deadline under the same
 // lock as the readers, so an older timeout cannot remove a new session.
 function watch() {
@@ -166,10 +178,17 @@ function watch() {
 		let guard = lock();
 		let delay = remaining();
 		if (delay <= 0) {
-			if (fs.stat(runtime + '.expires'))
-				stop();
+			let failure, report;
+			if (fs.stat(runtime + '.expires')) {
+				try { stop(); } catch (e) { failure = e; }
+				report = idleReport(!!failure);
+			}
 			owner.close();
 			guard.close();
+			if (report)
+				system(report);
+			if (failure)
+				die(failure.message);
 			return;
 		}
 		guard.close();
