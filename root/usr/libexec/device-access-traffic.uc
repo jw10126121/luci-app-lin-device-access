@@ -27,6 +27,14 @@ function clientDevices() {
 	return devices;
 }
 
+function readCommand(cmd) {
+	let pipe = fs.popen(cmd);
+	let data = pipe.read('all');
+	if (pipe.close() != 0)
+		die('无法读取网速统计数据');
+	return data;
+}
+
 function tablePresent() {
 	return index(split(readCommand('exec nft list tables inet'), '\n'), 'table inet device_access_traffic') >= 0;
 }
@@ -95,14 +103,6 @@ function configure(enable, check) {
 		fs.writefile(path, tableLayout(rules));
 	else
 		fs.unlink(path);
-}
-
-function readCommand(cmd) {
-	let pipe = fs.popen(cmd);
-	let data = pipe.read('all');
-	if (pipe.close() != 0)
-		die('无法读取网速统计数据');
-	return data;
 }
 
 function clientInterface(devices, name) {

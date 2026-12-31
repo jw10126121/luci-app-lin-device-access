@@ -33,7 +33,7 @@ done
 node --test tests/*.test.cjs
 
 # Execute the actual helper and nft binary inside a disposable network namespace.
-cp root/usr/libexec/device-access-{firewall,policy.uc} "$root/usr/libexec/"
+cp root/usr/libexec/device-access-{firewall,policy.uc,traffic.uc} "$root/usr/libexec/"
 sudo unshare --net chroot "$root" /bin/sh -e <<'OPENWRT'
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 touch /dev/null
@@ -47,6 +47,12 @@ UCI
 printf "config uhttpd 'main'\n list listen_http '0.0.0.0:80'\n" >/etc/config/uhttpd
 echo '{"zones":[{"name":"lan","match_devices":["br-lan"]},{"name":"guest","match_devices":["br-guest"]}]}' >/var/run/fw4.state
 nft add table inet fw4
+# Exercise the full script, including ucode's declaration order, without a sampler.
+nft add table inet device_access_traffic
+ucode /usr/libexec/device-access-traffic.uc stop
+tables=$(nft list tables inet)
+if echo "$tables" | grep -qx 'table inet device_access_traffic'; then exit 1; fi
+ucode /usr/libexec/device-access-traffic.uc stop
 helper=/usr/libexec/device-access-firewall
 "$helper" preflight
 first=$("$helper" update)

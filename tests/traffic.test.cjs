@@ -4,11 +4,13 @@ const { readFileSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 
 const source = readFileSync('root/usr/libexec/device-access-traffic.uc', 'utf8');
-const available = spawnSync('ucode', ['-e', 'import "fs"; import "uci";']).status === 0;
+const available = spawnSync('ucode', ['-e', 'exit(0);']).status === 0;
 const options = { skip: !available && 'requires OpenWrt ucode' };
 
 // Run the actual timer and rule generator with a virtual clock and nft table.
 function simulate(actions, failures = 0, renew = false) {
+	// Keep the real declaration order. ucode does not hoist readCommand.
+	const start = Math.min(source.indexOf('function readCommand'), source.indexOf('function tablePresent'));
 	const program = `
 		let now = 15, deadline = '12', present = true, layout = 'initial';
 		let held = false, writes = 0, sleeps = [], reports = [], baseline;
@@ -31,7 +33,7 @@ function simulate(actions, failures = 0, renew = false) {
 			if (held) die('logging under lock');
 			push(reports, report[2]);
 		}
-		function readCommand(cmd) {
+		function commandOutput(cmd) {
 			if (index(cmd, 'list tables') >= 0)
 				return present ? 'table inet device_access_traffic' : '';
 			return layout;
@@ -41,7 +43,9 @@ function simulate(actions, failures = 0, renew = false) {
 			readfile: path => path == 'test.expires' ? deadline : path == 'test.rules' ? baseline : null,
 			writefile: function(path, data) { if (path == 'test.rules') baseline = data; return true; },
 			unlink: function(path) { if (path == 'test.expires') deadline = null; },
-			popen: function() {
+			popen: function(cmd, mode) {
+				if (mode != 'w')
+					return { read: () => commandOutput(cmd), close: () => 0 };
 				writes++;
 				let installing;
 				return {
@@ -54,7 +58,7 @@ function simulate(actions, failures = 0, renew = false) {
 				};
 			}
 		};
-		${source.slice(source.indexOf('function tablePresent'), source.indexOf('function readCommand'))}
+		${source.slice(start, source.indexOf('function clientInterface'))}
 		${source.slice(source.indexOf('function stop()'), source.indexOf('function renew()'))
 			.replaceAll('sleep(', 'pause(').replace('system(report)', 'logReport(report)')}
 		let failed = false;
