@@ -12,7 +12,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 root=$work/openwrt
 mkdir "$root"
-curl -fsSL --retry 3 "https://downloads.openwrt.org/releases/$version/targets/x86/64/openwrt-$version-x86-64-rootfs.tar.gz" -o "$work/rootfs.tar.gz"
+curl -fsSL --http1.1 --retry 3 --retry-all-errors --connect-timeout 15 --max-time 120 +    "https://downloads.openwrt.org/releases/$version/targets/x86/64/openwrt-$version-x86-64-rootfs.tar.gz" -o "$work/rootfs.tar.gz"
 printf '%s  %s\n' "$checksum" "$work/rootfs.tar.gz" | sha256sum -c -
 tar -xzf "$work/rootfs.tar.gz" -C "$root"
 mkdir -p "$root/tmp/run" "$root/tmp/.uci"

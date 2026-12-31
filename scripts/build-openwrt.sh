@@ -45,7 +45,7 @@ build_package() (
     trap 'rm -rf "$temp"' EXIT
 
     cd "$temp"
-    curl --fail --silent --show-error --location --retry 3 "$url/sha256sums" -o sha256sums
+    curl -fsSL --http1.1 --retry 3 --retry-all-errors --connect-timeout 15 "$url/sha256sums" -o sha256sums
     archive="$(awk -v version="$version" '
         { name = substr($2, 2) }
         index(name, "openwrt-sdk-" version "-x86-64_") == 1 && name ~ /\.Linux-x86_64\.tar\.zst$/ {
@@ -57,7 +57,7 @@ build_package() (
         printf 'The OpenWrt %s SDK was not found in sha256sums.\n' "$version" >&2
         exit 1
     fi
-    curl --fail --silent --show-error --location --retry 3 "$url/$archive" -o "$archive"
+    curl -fsSL --http1.1 --retry 3 --retry-all-errors --connect-timeout 15 "$url/$archive" -o "$archive"
     awk -v name="*$archive" '$2 == name' sha256sums | sha256sum -c -
     tar --zstd -xf "$archive"
     cd "${archive%.tar.zst}"
