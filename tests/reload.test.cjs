@@ -126,6 +126,10 @@ fi
 for action in "$@"; do
 	case "$action" in
 		status) policy status ;;
+		repair) expected_revision=12; repair_policy ;;
+		stale) expected_revision=11; repair_policy ;;
+		report) policy status; echo "$rule_status" >>events ;;
+		forget) rm -f baseline ;;
 		preflight) sync_approval preflight ;;
 		upgrade) upgrade_policy ;;
 		reload) reload_policy ;;
@@ -260,4 +264,18 @@ test('a failed nft transaction cannot report successful synchronization', t => {
 test('a successful command with missing runtime rules still fails verification', t => {
 	const { events } = simulate(t, ['reload'], { initial: 0, outcome: 'unchanged' }, /无法同步联网控制规则/);
 	assert.deepEqual(events, ['check', 'write', 'check']);
+});
+
+test('read-only status distinguishes failure, absence, drift and lost baseline', t => {
+	assert.deepEqual(simulate(t, ['report', 'drift', 'report', 'unreadable', 'report']).events,
+		['check', 'healthy', 'check', 'rules_drifted', 'check', 'check_failed']);
+	assert.deepEqual(simulate(t, ['report'], { initial: 0 }).events, ['check', 'rules_missing']);
+	assert.deepEqual(simulate(t, ['forget', 'report']).events, ['check', 'snapshot_missing']);
+});
+
+test('manual repair verifies live rules and refuses stale or unreadable state', t => {
+	assert.equal(simulate(t, ['repair', 'repair'], { initial: 0 }).writes, 1);
+	assert.equal(simulate(t, ['unreadable', 'repair'], {}, /无法直接修复/).writes, 0);
+	assert.equal(simulate(t, ['stale'], { initial: 0 }, /配置已更新/).writes, 0);
+	assert.equal(simulate(t, ['repair'], { initial: 0, pending: 'device_access.main.enabled=0' }, /未提交/).writes, 0);
 });

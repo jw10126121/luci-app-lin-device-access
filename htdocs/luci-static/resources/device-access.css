@@ -1188,3 +1188,30 @@
 	.device-access .device-access-stat dt { font-size: .75rem; }
 	.device-access input:not([type="checkbox"]) { font-size: 1rem; }
 }
+
+.device-access .da-diagnose {
+	background: none;
+	border: 0;
+	color: var(--da-accent);
+	cursor: pointer;
+	font-size: .85rem;
+	padding: .2rem .35rem;
+}
+.device-access .da-diagnose:hover { text-decoration: underline; }
+.device-access-editor-modal .da-report {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	max-height: 60vh;
+	overflow: auto;
+	line-height: 1.8;
+}
+
+.device-access .da-stat-filter {
+	color: inherit;
+	font: inherit;
+	border: 0;
+	padding: 0;
+	background: none;
+	cursor: pointer;
+}
+.device-access .da-stat-filter:hover { color: var(--da-accent); }

@@ -13,6 +13,7 @@ jobs:
   build:
     name: OpenWrt ${{ matrix.version }} (${{ matrix.format }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -28,11 +29,22 @@ jobs:
           persist-credentials: false
       - name: 验证配置同步、网速统计和防火墙规则
         run: bash scripts/test-openwrt.sh "${{ matrix.version }}"
+      - name: 恢复 OpenWrt SDK 归档
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/device-access-sdk/*.tar.zst
+          key: 'openwrt-${{ matrix.version }}-sdk-linux-v1'
+      - name: 安装构建依赖
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        run: sudo bash scripts/build-openwrt.sh --dependencies
       - name: 构建安装包
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         env:
           OPENWRT_VERSION: ${{ matrix.version }}
-        run: sudo bash scripts/build-openwrt.sh "$OPENWRT_VERSION"
+        run: bash scripts/build-openwrt.sh "$OPENWRT_VERSION"
       - name: 上传安装包
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: luci-app-lin-device-access-openwrt-${{ matrix.version }}-${{ matrix.format }}

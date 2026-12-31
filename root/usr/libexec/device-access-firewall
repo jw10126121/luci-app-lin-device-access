@@ -201,7 +201,15 @@ load_rules() (
 		     printf '%s\n%s\n' "$desired" "$live" | cmp -s - "$cache"; then
 			return 0
 		fi
-		[ "$1" != check ] || return 1
+		# Only report drift after a successful read. Other failures remain unknown.
+		if [ "$1" = check ]; then
+			case "$live" in
+				absent) return 10 ;;
+				present|drift) return 11 ;;
+			esac
+			[ -r "$cache" ] || return 12
+			return 11
+		fi
 	fi
 	batch="$(mktemp /tmp/device-access-rules.XXXXXX)" || return 1
 	trap 'rm -f "$batch"' EXIT

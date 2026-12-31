@@ -56,7 +56,7 @@ function describe(s) {
 }
 
 let cores = length(match(fs.readfile('/proc/stat') || '', /cpu[0-9]+ /g));
-let previous, reported = {}, recovered = 0, pending = false;
+let previous, reported = {}, missing = {};
 function observe(s) {
 	let issues = [];
 	if (s.free != null && s.total > 0 && s.free * 20 <= s.total)
@@ -72,24 +72,38 @@ function observe(s) {
 			push(issues, name + '锁连续两次被同一进程占用');
 	}
 	previous = s;
-	// Deduplicate each condition independently, preserving new symptoms.
-	if (length(issues)) {
-		recovered = 0;
-		if (!length(filter(issues, issue => reported[issue] == null || s.now - reported[issue] >= 1800)))
-			return;
-		for (let issue in issues)
+	let warnings = [], recovered = [];
+	for (let issue in issues) {
+		if (missing[issue] != null)
+			missing[issue] = 0;
+		if (reported[issue] == null || s.now - reported[issue] >= 1800) {
 			reported[issue] = s.now;
-		pending = true;
-		return ['WARN', join('、', issues) + '。' + describe(s)];
+			missing[issue] = 0;
+			push(warnings, issue);
+		}
 	}
-	if (pending && ++recovered == 2) {
-		pending = false;
-		return ['INFO', '连续两次检查未再检测到上述异常。' + describe(s)];
+	for (let issue in keys(missing)) {
+		if (index(issues, issue) >= 0)
+			continue;
+		missing[issue]++;
+		if (missing[issue] < 2)
+			continue;
+		delete missing[issue];
+		push(recovered, issue);
+	}
+	if (length(warnings) || length(recovered)) {
+		let message = length(warnings) ? join('、', warnings) + '。' : '';
+		if (length(recovered))
+			message += '连续两次未再检测到' + join('、', recovered) + '。';
+		return [length(warnings) ? 'WARN' : 'INFO', message + describe(s)];
 	}
 }
 
 while (true) {
-	let event = observe(snapshot());
+	let current = snapshot();
+	let event = observe(current);
+	if (fs.writefile(runtime + '.health.tmp', describe(current)))
+		fs.rename(runtime + '.health.tmp', runtime + '.health');
 	if (event)
 		system(['/usr/libexec/rpcd/device_access', 'health', event[0], event[1]]);
 	sleep(10000);

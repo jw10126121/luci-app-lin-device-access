@@ -3,6 +3,11 @@ set -euo pipefail
 
 package=luci-app-lin-device-access
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+dependencies_only=0
+if [[ ${1:-} == --dependencies ]]; then
+    shift
+    dependencies_only=1
+fi
 if (( $# == 0 )); then
     set -- 24.10.8 25.12.6
 fi
@@ -25,6 +30,7 @@ if (( EUID == 0 )); then
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         aria2 build-essential bzip2 ca-certificates curl file gawk gettext git libncurses-dev \
         libssl-dev pkg-config python3 python3-setuptools rsync time unzip wget zlib1g-dev zstd
+    if (( dependencies_only )); then exit 0; fi
     workspace="$(mktemp -d)"
     trap 'rm -rf "$workspace"' EXIT
     cp -R "$repo/Makefile" "$repo/LICENSE" "$repo/NOTICE" "$repo/htdocs" "$repo/root" "$repo/scripts" "$workspace/"
@@ -46,7 +52,9 @@ build_package() (
     trap 'rm -rf "$temp"' EXIT
 
     cd "$temp"
-    curl -fsSL --http1.1 --retry 3 --retry-all-errors --connect-timeout 15 "$url/sha256sums" -o sha256sums
+    cache="$HOME/.cache/device-access-sdk"
+    mkdir -p "$cache"
+    curl -fsSL --http1.1 --retry 3 --retry-all-errors --connect-timeout 15 --max-time 45 "$url/sha256sums" -o sha256sums
     archive="$(awk -v version="$version" '
         { name = substr($2, 2) }
         index(name, "openwrt-sdk-" version "-x86-64_") == 1 && name ~ /\.Linux-x86_64\.tar\.zst$/ {
@@ -58,13 +66,25 @@ build_package() (
         printf 'The OpenWrt %s SDK was not found in sha256sums.\n' "$version" >&2
         exit 1
     fi
-    # Keep completed pieces when a large SDK transfer is interrupted.
-    aria2c --continue=true --file-allocation=none --max-connection-per-server=4 \
-        --split=4 --connect-timeout=15 --timeout=45 --max-tries=5 --retry-wait=5 \
-        --show-console-readout=false --summary-interval=30 --out="$archive" \
-        "$url/$archive" "https://mirrors.tuna.tsinghua.edu.cn/openwrt/$target/$archive"
-    awk -v name="*$archive" '$2 == name' sha256sums | sha256sum -c -
-    tar --zstd -xf "$archive"
+    digest="$(awk -v name="*$archive" '$2 == name { print $1 }' sha256sums)"
+    if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "Invalid SDK checksum for $archive" >&2
+        exit 1
+    fi
+    verify_archive() {
+        printf '%s  %s\n' "$digest" "$1" | sha256sum -c -
+    }
+    if [[ ! -s "$cache/$archive" ]] || ! verify_archive "$cache/$archive"; then
+        echo "Downloading SDK $version (12 minute limit)"
+        timeout 12m aria2c --continue=true --file-allocation=none --max-connection-per-server=4 \
+            --split=4 --connect-timeout=15 --timeout=45 --max-tries=5 --retry-wait=5 \
+            --show-console-readout=false --summary-interval=30 --out="$archive" \
+            "$url/$archive" "https://mirrors.tuna.tsinghua.edu.cn/openwrt/$target/$archive"
+        verify_archive "$archive"
+        mv "$archive" "$cache/$archive"
+    fi
+    echo "SDK verified after $SECONDS seconds"
+    tar --zstd -xf "$cache/$archive"
     cd "${archive%.tar.zst}"
 
     pkg_dir="package/$package"

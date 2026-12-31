@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 
 const source = readFileSync('htdocs/luci-static/resources/view/network/device_access.js', 'utf8');
+const modelSource = readFileSync('htdocs/luci-static/resources/device_access_model.js', 'utf8');
+const model = new Function('baseclass', modelSource)({ extend: methods => methods });
 // Load the production helpers with just the LuCI globals they use.
 const helpers = new Function('rpc', 'L', 'E', source.slice(0, source.indexOf('return view.extend(')) +
 	'return { interfaceSubnets, deviceRows, planBindings, addressDetails, addressList };');
@@ -256,7 +258,7 @@ function policySession() {
 		{ extend: methods => methods }, uci, { toArray: value => [].concat(value ?? []) }, { clearTimeout() {} });
 	Object.assign(view, { config: structuredClone(config), state: { revision: '12' }, setChanges() {} });
 	view.resetEditor();
-	return { view, calls, config, id };
+	return { view, calls, config, id, uci };
 }
 
 test('an unchanged editor with reordered MACs skips validation and UCI writes', async () => {
@@ -331,7 +333,7 @@ function trafficView(sample) {
 		clearTimeout(key) { timers.delete(key); }
 	};
 	const rpc = { declare: config => config.method === 'traffic' ? sample : undefined };
-	const view = new Function('rpc', 'view', 'window', 'document', source)(rpc, { extend: m => m }, window, document);
+	const view = new Function('rpc', 'view', 'window', 'document', 'model', source)(rpc, { extend: m => m }, window, document, model);
 	Object.assign(view, { content: { isConnected: true }, trafficEnabled: true, trafficInterval: 2, updateRates() {} });
 	view.resetTraffic();
 	view.scheduleTraffic(0);
@@ -389,4 +391,50 @@ test('hidden pages stop polling and a slow reply cannot overlap a retry or disab
 	assert.equal(view.trafficEnabled, true);
 	assert.equal(view.trafficRequest, null);
 	assert.equal(timers.size, 0);
+});
+
+test('retry after a DHCP failure keeps the accepted policy and only adds the missing host', async () => {
+	const { view, calls, config, uci } = policySession();
+	view.records.names[mac] = 'new';
+	uci.changes = async () => config.main.revision === '13' ? { device_access: [['set', 'main', 'revision', '13']] } : {};
+	let attempts = 0;
+	uci.callAdd = async () => {
+		if (++attempts === 1) throw new Error('DHCP unavailable');
+		return 'host1';
+	};
+	view.bindingPlan = async () => ({ devices: { hosts: [] }, plan: [{ values: lan }] });
+	await assert.rejects(view.stage(view.editorPolicy(), [lan]), /已暂存.*DHCP 已完成 0\/1/);
+	await view.stage(view.editorPolicy(), [lan]);
+	assert.equal(attempts, 2);
+	assert.equal(calls.filter(call => Array.isArray(call)).length, 2);
+	assert.equal(view.devices.hosts.length, 1);
+});
+
+test('save and apply stops before applying if saving fails', async () => {
+	const { view } = policySession();
+	view.recordEdit(() => { view.mode = 'deny'; });
+	let saves = 0;
+	view.saveEdits = async () => { saves++; return false; };
+	await view.finishChanges(false);
+	assert.equal(saves, 1);
+	assert.equal(view.hasUnsavedEdits(), true);
+});
+
+test('slow traffic sample backs off once and resumes selected interval', async () => {
+	let delay = 2200;
+	const { tick, view } = trafficView(async () => ({ ok: true, counters: {}, time: 1, elapsed_ms: delay }));
+	await tick(0);
+	assert.match(view.trafficMessage, /采样较慢/);
+	delay = 50;
+	await tick(5000);
+	await tick(2000);
+	assert.equal(view.trafficMessage, '');
+});
+
+test('diagnosis distinguishes the source of permission and active default routes', () => {
+	assert.equal(model.permission('whitelist', 'deny'), '允许联网（单设备规则）');
+	assert.equal(model.permission('default', 'deny'), '禁止联网（全局默认）');
+	const route = [{ target: '::', mask: 0 }];
+	assert.equal(model.uplinks({ interface: [{ interface: 'wan6', up: true, route, 'dns-server': ['::1'] },
+		{ interface: 'wan', up: false, route }] }), 'wan6（有 DNS 配置）');
 });

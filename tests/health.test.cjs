@@ -40,3 +40,11 @@ test('resource warnings work with speed off and rate-limit repeat episodes', opt
 	assert.deepEqual(out.map(e => e?.[0] || null), ['WARN', null, null, 'WARN']);
 	assert.match(out[0][1], /可用内存≤5%.*连接跟踪≥90%.*0 MiB.*90\/100.*无统计期限/);
 });
+
+test('a second issue does not postpone the first reminder and can recover independently', options, () => {
+	const low = { free: 1, total: 100 };
+	const out = events(low, { ...low, now: 1790, count: 90, max: 100 }, { ...low, now: 1800 }, { ...low, now: 1810 });
+	assert.match(out[1][1], /连接跟踪≥90%/);
+	assert.match(out[2][1], /可用内存≤5%/);
+	assert.match(out[3][1], /未再检测到连接跟踪≥90%/);
+});

@@ -5,13 +5,13 @@
 'require ui';
 'require dom';
 'require session';
+'require device_access_model as model';
 
 const getTraffic = rpc.declare({ object: 'device_access', method: 'traffic', nobatch: true, reject: true });
 const setTraffic = rpc.declare({ object: 'device_access', method: 'set_traffic', params: ['enabled'], reject: true });
 const trafficIntervals = [1, 2, 3, 5];
 const trafficWaitMs = 8000;
 const trafficFailureLimit = 3;
-const policySaveDelayMs = 250;
 const trafficSorts = { down: '下载优先', up: '上传优先', combined: '总速优先' };
 const followModes = { normal: '正常排序', pinned: '关注置顶', only: '只看关注' };
 
@@ -27,23 +27,18 @@ function formatRate(rate) {
 	return `${rate.toFixed(unit && rate < 100 ? 1 : 0)} ${units[unit]}`;
 }
 
-function trafficRates(previous, current) {
-	if (!previous || previous.generation !== current.generation || current.time <= previous.time)
-		return null;
-	const elapsed = current.time - previous.time;
-	const rates = new Map();
-	for (const [key, [mac, down, up]] of Object.entries(current.counters)) {
-		if (!mac)
-			continue;
-		const before = previous.counters[key];
-		if (before && (before[0] !== mac || down < before[1] || up < before[2]))
-			continue;
-		const rate = rates.get(mac) ?? { down: 0, up: 0 };
-		rate.down += (down - (before?.[1] ?? 0)) / elapsed;
-		rate.up += (up - (before?.[2] ?? 0)) / elapsed;
-		rates.set(mac, rate);
-	}
-	return rates;
+const getRevision = rpc.declare({ object: 'device_access', method: 'revision', reject: true });
+const checkDNS = rpc.declare({ object: 'device_access', method: 'dns_check', reject: true });
+const repairRules = rpc.declare({ object: 'device_access', method: 'repair', params: ['revision'], reject: true });
+const ruleStatus = {
+	healthy: '运行规则正常', disabled: '联网控制已关闭', legacy: '旧版配置需要迁移',
+	include_mismatch: '防火墙加载配置需重新应用', rules_missing: '运行规则缺失',
+	rules_drifted: '运行规则与配置不一致', snapshot_missing: '规则校验快照缺失',
+	check_failed: '暂时无法核对防火墙，请重新检查'
+};
+
+function needsApply(state) {
+	return state.migration && (!state.rule_status || ['legacy', 'include_mismatch'].includes(state.rule_status));
 }
 
 const getStatus = rpc.declare({ object: 'device_access', method: 'status', reject: true });
@@ -305,6 +300,21 @@ function toolbarIcon(name) {
 
 function selectControl(select) {
 	return E('span', { class: 'device-access-select' }, select);
+}
+
+async function copyText(element) {
+	try {
+		await navigator.clipboard.writeText(element.textContent);
+		ui.addTimeLimitedNotification(null, E('p', '已复制。'), 2000, 'info');
+	}
+	catch (error) {
+		const range = document.createRange();
+		range.selectNodeContents(element);
+		const selection = window.getSelection();
+		selection.removeAllRanges();
+		selection.addRange(range);
+		ui.addNotification(null, E('p', '内容已选中，请手动复制。'), 'info');
+	}
 }
 
 function checkReply(reply) {
@@ -607,28 +617,35 @@ return view.extend({
 			return document.createDocumentFragment();
 		this.applyButton = E('button', {
 			type: 'button', class: 'btn cbi-button cbi-button-apply important', click: () => this.finishChanges(false)
-		}, '应用');
+		}, '保存并应用');
+		this.saveButton = E('button', {
+			type: 'button', class: 'btn cbi-button cbi-button-save', click: () => this.saveEdits()
+		}, '保存');
 		this.resetButton = E('button', {
 			type: 'button', class: 'btn cbi-button cbi-button-reset', click: () => this.finishChanges(true)
 		}, '重置');
 		this.updateFooter();
 		return E('div', { class: 'cbi-page-actions device-access-actions', 'aria-label': '联网控制操作' }, [
-			this.applyButton, ' ', this.resetButton
+			this.applyButton, ' ', this.saveButton, ' ', this.resetButton
 		]);
 	},
 
 	updateFooter() {
 		if (this.policyStatus) {
 			const pending = this.hasUnsavedEdits() || this.changes.device_access?.length;
-			this.policyStatus.textContent = this.state.migration ? '联网规则需要重新应用'
+			this.policyStatus.textContent = this.stale ? '配置已更新，请刷新页面'
+				: this.state.migration ? ruleStatus[this.state.rule_status] || '联网规则需要重新应用'
+				: this.hasUnsavedEdits() ? '有未保存的更改'
 				: pending ? '列表含待应用的更改'
 				: this.state.enabled ? '当前已启用' : '联网控制未启用，设备规则暂不生效';
-			this.policyStatus.dataset.tone = this.state.enabled && !this.state.migration && !pending ? 'online' : 'unknown';
+			this.policyStatus.dataset.tone = this.state.enabled && !this.stale && !this.state.migration && !pending ? 'online' : 'unknown';
 		}
 		if (!this.applyButton)
 			return;
 		const unsaved = this.hasUnsavedEdits();
-		this.applyButton.disabled = this.working || unsaved || !(this.hasPending || this.state.migration);
+		this.applyButton.disabled = this.working || this.stale || !(unsaved || this.hasPending || needsApply(this.state));
+		if (this.saveButton)
+			this.saveButton.disabled = this.working || this.stale || !unsaved;
 		this.resetButton.disabled = this.working || !(this.hasPending || unsaved);
 	},
 
@@ -639,6 +656,7 @@ return view.extend({
 		return {
 			leases: discovery.value?.leases ?? [],
 			hints: discovery.value?.hints ?? {},
+			interfaces: interfaces.value,
 			subnets: interfaceSubnets(interfaces.value),
 			hosts: bindings.status === 'fulfilled' ? hostSections(bindings.value) : [],
 			...(connections.value ?? { connections: {}, online: {}, ssids: {}, guests: {}, addresses: {}, lastConnections: {}, lastSsids: {} }),
@@ -653,7 +671,7 @@ return view.extend({
 		return {
 			connections: data.connections ?? {}, online: data.online ?? {},
 			ssids: data.ssids ?? {}, zones: data.zones ?? {}, guests: data.guests ?? {}, addresses: data.addresses ?? {},
-			lastConnections: data.last_connections ?? {}, lastSsids: data.last_ssids ?? {}, lastIPs: data.last_ips ?? {}
+			lastConnections: data.last_connections ?? {}, lastSsids: data.last_ssids ?? {}, lastIPs: data.last_ips ?? {}, lastSeen: data.last_seen ?? {}
 		};
 	},
 
@@ -663,6 +681,8 @@ return view.extend({
 
 	render([state, devices, config, changes]) {
 		this.config = config;
+		this.completedBindings = null;
+		this.retryImport = false;
 		this.setChanges(changes);
 		this.state = state;
 		this.devices = devices;
@@ -691,11 +711,28 @@ return view.extend({
 		this.resetEditor();
 		this.draw();
 		this.scheduleOnlineRefresh();
+		const warnUnsaved = event => {
+			if (this.content.isConnected && this.hasUnsavedEdits()) {
+				event.preventDefault();
+				event.returnValue = true;
+			}
+		};
+		window.addEventListener('beforeunload', warnUnsaved);
+		const revisionTimer = window.setInterval(() => {
+			if (!this.content.isConnected) {
+				window.clearInterval(revisionTimer);
+				window.removeEventListener('beforeunload', warnUnsaved);
+			}
+			else if (!document.hidden)
+				this.checkRevision();
+		}, 45000);
 		const onVisibilityChange = () => {
 			if (!this.content.isConnected) {
 				document.removeEventListener('visibilitychange', onVisibilityChange);
 				return;
 			}
+			if (!document.hidden)
+				this.checkRevision();
 			if (!this.trafficEnabled)
 				return;
 			if (document.hidden) {
@@ -894,11 +931,16 @@ return view.extend({
 			[toolbarIcon('refresh-cw'), '刷新日志']);
 		const clear = E('button', { type: 'button', class: 'btn cbi-button device-access-control da-clear-logs' },
 			[toolbarIcon('eraser'), '清空日志']);
-		const panel = E('details', { class: 'device-access-panel device-access-logs' }, [
+		let entries = '';
+		const filter = E('input', { type: 'search', placeholder: '搜索日志、配置版本或设备', 'aria-label': '搜索日志' });
+		const levelFilter = E('select', { 'aria-label': '日志级别' }, ['全部', '警告和错误', '仅错误'].map((label, index) =>
+			E('option', { value: String(index) }, label)));
+		const copy = E('button', { type: 'button', class: 'btn cbi-button', click: () => copyText(output) }, '复制结果');
+		const panel = this.logPanel = E('details', { class: 'device-access-panel device-access-logs' }, [
 			E('summary', '日志'),
 			E('div', { class: 'device-access-toolbar' }, [
 				refreshSwitch(autoRefresh, '日志自动刷新'),
-				E('div', { class: 'da-log-actions' }, [refresh, clear]), status
+				E('div', { class: 'da-log-actions' }, [refresh, clear]), filter, levelFilter, copy, status
 			]),
 			output
 		]);
@@ -907,7 +949,7 @@ return view.extend({
 		this.updateLogControls = () => {
 			autoRefresh.disabled = this.working;
 			refresh.disabled = this.working || loading;
-			clear.disabled = this.readonly || this.working || loading || !output.textContent;
+			clear.disabled = this.readonly || this.working || loading || !entries;
 		};
 		this.updateLogControls();
 		this.scheduleLogRefresh = () => {
@@ -922,6 +964,27 @@ return view.extend({
 						this.refreshLogs();
 				}, (this.state.refresh_settings?.logs ?? 10) * 1000);
 		};
+		const displayLogs = () => {
+			const lines = (entries || '').split('\n').filter(entry => {
+				const level = entry.split('\t')[1];
+				if (levelFilter.value === '2' && level !== 'ERROR') return false;
+				if (levelFilter.value === '1' && level !== 'ERROR' && level !== 'WARN') return false;
+				return entry && entry.toLowerCase().includes(filter.value.trim().toLowerCase());
+			}).reverse().map(entry => {
+				const [epoch, level, message] = entry.split('\t');
+				const time = new Date(Number(epoch) * 1000);
+				const label = level === 'ERROR' ? '错误' : level === 'WARN' ? '警告' : '信息';
+				return message && Number.isFinite(time.getTime()) ? `${formatTime.format(time)}  ${label}  ${message}` : entry;
+			}).join('\n');
+			if (output.textContent !== lines)
+				output.textContent = lines;
+			copy.disabled = !lines;
+			const nextStatus = lines ? '' : entries ? '无匹配日志。' : '暂无日志。';
+			if (status.textContent !== nextStatus)
+				status.textContent = nextStatus;
+		};
+		filter.addEventListener('input', displayLogs);
+		levelFilter.addEventListener('change', displayLogs);
 		const loadLogs = async (clearFirst = false) => {
 			if (!panel.open || loading || (clearFirst && clear.disabled))
 				return;
@@ -931,18 +994,8 @@ return view.extend({
 			this.updateLogControls();
 			window.clearTimeout(timer);
 			try {
-				const { entries } = checkReply(clearFirst ? await clearLogs() : await getLogs());
-				const lines = (entries || '').split('\n').filter(Boolean).reverse().map(entry => {
-					const [epoch, level, message] = entry.split('\t');
-					const time = new Date(Number(epoch) * 1000);
-					const label = level === 'ERROR' ? '错误' : level === 'WARN' ? '警告' : '信息';
-					return message && Number.isFinite(time.getTime()) ? `${formatTime.format(time)}  ${label}  ${message}` : entry;
-				}).join('\n');
-				if (output.textContent !== lines)
-					output.textContent = lines;
-				const nextStatus = lines ? '' : '暂无日志。';
-				if (status.textContent !== nextStatus)
-					status.textContent = nextStatus;
+				entries = checkReply(clearFirst ? await clearLogs() : await getLogs()).entries;
+				displayLogs();
 			}
 			catch (error) {
 				status.textContent = (clearFirst ? '无法清空日志。' : '无法读取日志。') + error.message;
@@ -971,8 +1024,6 @@ return view.extend({
 	},
 
 	resetEditor(policy = sessionPolicy(this.config), operations = []) {
-		window.clearTimeout(this.saveTimer);
-		this.saveTimer = null;
 		this.enabled = policy.enabled;
 		this.mode = policyMode(policy);
 		this.selections = policyLists(policy);
@@ -1005,14 +1056,6 @@ return view.extend({
 		if (binding || !sameData(before, this.editorPolicy())) {
 			this.operations.push(binding);
 			this.updateFooter();
-			window.clearTimeout(this.saveTimer);
-			this.saveTimer = window.setTimeout(() => {
-				this.saveTimer = null;
-				if (this.working)
-					this.saveAfterWork = true;
-				else
-					this.saveEdits();
-			}, policySaveDelayMs);
 		}
 	},
 
@@ -1204,6 +1247,7 @@ return view.extend({
 				ruleSelect.value = (alreadyBound && deviceRule(this.selections, mac)) || 'default';
 			});
 		}
+		let stagedMac = null;
 		const submitLabel = editing ? '保存' : '确认添加';
 		const submitButton = E('button', { type: 'submit', class: 'btn cbi-button-action' }, submitLabel);
 		const submit = async event => {
@@ -1212,7 +1256,7 @@ return view.extend({
 				return;
 			const mac = normalizeMac(macField.value);
 			const existing = this.devicesByMac.get(mac);
-			const duplicate = !editing && !this.records.removed[mac] &&
+			const duplicate = !editing && stagedMac !== mac && !this.records.removed[mac] &&
 				(this.manualMacs.has(mac) || this.records.names[mac] || (!existing?.bound && deviceRule(this.selections, mac)));
 			if (!mac || duplicate) {
 				status.textContent = mac ? '此 MAC 已有记录，请在列表中编辑该设备。' : '请输入有效的 MAC 地址。';
@@ -1259,8 +1303,8 @@ return view.extend({
 				binding = { mac, ip, zone, name: bindingName, replace: !!match, followConnection };
 			}
 			const rule = ruleSelect.value;
-			const nameChanged = hostname !== initialName;
-			if (editing && !binding && !nameChanged && rule === (device.rule || 'default')) {
+			const nameChanged = hostname !== (stagedMac ? this.records.names[mac] || '' : initialName);
+			if (!stagedMac && editing && !binding && !nameChanged && rule === (device.rule || 'default')) {
 				ui.hideModal();
 				this.focusDeviceEditor(mac);
 				return;
@@ -1284,8 +1328,14 @@ return view.extend({
 				submitButton.textContent = '正在保存…';
 				status.hidden = true;
 				const saved = await this.saveEdits(error => {
-					this.resetEditor(previous, edits);
-					if (edits.length)
+					if (error.policySaved) {
+						stagedMac = mac;
+						macField.readOnly = true;
+						this.resetEditor();
+					}
+					else
+						this.resetEditor(previous, edits);
+					if (!error.policySaved && edits.length)
 						this.saveError = '请重试保存之前的修改。';
 					status.textContent = error.message;
 					status.hidden = false;
@@ -1348,13 +1398,68 @@ return view.extend({
 		]);
 	},
 
-	networkCell({ effective, network }) {
+	async diagnose(mac) {
+		const report = E('pre', { class: 'da-report', tabindex: 0 }, '正在读取设备及运行规则…');
+		const retry = E('button', { type: 'button', class: 'btn cbi-button', disabled: '',
+			click: () => this.diagnose(mac) }, '重新检查');
+		const copy = E('button', { type: 'button', class: 'btn cbi-button', disabled: '', click: () => copyText(report) }, '复制诊断结果');
+		const dns = E('button', { type: 'button', class: 'btn cbi-button', disabled: '', click: async () => {
+			dns.disabled = true;
+			try {
+				const { resolved } = checkReply(await checkDNS());
+				report.textContent += resolved ? '\n路由器已解析 openwrt.org' : '\n路由器解析 openwrt.org 失败或超时';
+			}
+			catch (error) { report.textContent += '\n' + error.message; }
+		} }, '测试路由器 DNS（openwrt.org）');
+		ui.showModal('联网诊断', [report, E('div', { class: 'button-row' }, [retry, copy,
+			...(!this.readonly ? [dns] : []),
+			E('button', { type: 'button', class: 'btn cbi-button', click: () => {
+				ui.hideModal();
+				this.logPanel.open = true;
+				this.logPanel.scrollIntoView();
+			} }, '查看日志'),
+			E('button', { type: 'button', class: 'btn cbi-button', click: ui.hideModal }, '关闭')
+		])], 'device-access-editor-modal');
+		try {
+			const [state, devices, changes] = await Promise.all([waitForSync(getStatus), this.readDevices(), uci.changes()]);
+			const device = deviceRows(devices, [mac]).find(item => item.mac === mac);
+			const rule = state.records?.removed?.[mac] ? '' : deviceRule(policyLists(state), mac);
+			const sample = this.trafficSample;
+			const lines = [mac, new Date().toLocaleString(),
+				devices.connectionError ? '无法读取连接状态' : devices.online[mac] ? '在线' : '当前未检测到在线',
+				devices.lastSeen?.[mac] != null ? `上次观察到在线　约 ${devices.lastSeen[mac]} 分钟前` : '',
+				'接入网络　' + (zoneNames[device?.currentZone] || '未知'),
+				devices.ssids[mac] ? 'Wi-Fi　' + devices.ssids[mac] : '',
+				...[...(device?.addresses || [])].filter(ip => ip.includes(':')).map(ip => 'IPv6　' + ip),
+				...addressDetails(device),
+				devices.bindingError ? '无法读取 DHCP 绑定' : '',
+				device?.current && device.bindingIP && device.current !== device.bindingIP ? '当前 IPv4 与绑定不同，请检查租约' : '',
+				'生效配置　' + (state.enabled ? model.permission(rule, state.mode) : '联网控制已关闭'),
+				'配置版本　' + state.revision,
+				this.hasUnsavedEdits() ? '页面有未保存的编辑' : '',
+				changes.device_access?.length || changes.dhcp?.length ? 'LuCI 有待应用的联网或 DHCP 更改' : '',
+				'运行状态　' + (ruleStatus[state.rule_status] || '请更新后端后重试'),
+				'路由器默认路由　' + model.uplinks(devices.interfaces),
+				state.health ? '最近系统采样　' + state.health : '',
+				sample?.elapsed_ms != null ? `最近网速采样　${sample.elapsed_ms} ms，锁等待 ${sample.lock_ms} ms` : ''
+			];
+			report.textContent = lines.filter(Boolean).join('\n');
+			copy.disabled = false;
+			dns.disabled = false;
+		}
+		catch (error) { report.textContent = error.message; }
+		finally { retry.disabled = false; }
+	},
+
+	networkCell({ effective, network, mac }) {
 		const label = networkLabels[effective];
 		return E('td', { class: 'td device-access-access' }, E('div', { class: 'da-network-summary' }, [
 			E('span', { class: 'device-access-mobile-label', 'aria-hidden': 'true' }, '联网配置'),
 			E('span', {
 				class: 'device-access-pill da-network-current', 'data-tone': effective, 'data-network': network
-			}, network === 'default' ? `${networkLabels.default}（${label}）` : label)
+			}, network === 'default' ? `${networkLabels.default}（${label}）` : label),
+			E('button', { type: 'button', class: 'da-diagnose', click: () => this.diagnose(mac),
+				'aria-label': mac + ' 联网诊断' }, '诊断')
 		]));
 	},
 
@@ -1486,6 +1591,7 @@ return view.extend({
 	},
 
 	resetTraffic() {
+		this.slowSample = false;
 		this.trafficFailures = 0;
 		this.trafficPaused = false;
 		this.trafficSample = this.rates = null;
@@ -1598,7 +1704,7 @@ return view.extend({
 			this.trafficNotice.title = this.trafficNotice.textContent = message;
 	},
 
-	scheduleTraffic(delay = this.trafficInterval * 1000) {
+	scheduleTraffic(delay = (this.slowSample ? 5 : this.trafficInterval) * 1000) {
 		window.clearTimeout(this.trafficTimer);
 		this.trafficTimer = null;
 		if (!this.trafficEnabled || document.hidden || this.trafficPaused)
@@ -1638,13 +1744,16 @@ return view.extend({
 					this.setTrafficEnabled(false);
 					return;
 				}
-				this.rates = trafficRates(baseline, sample);
+				this.rates = model.trafficRates(baseline, sample);
 				this.trafficSample = sample;
+				this.slowSample = sample.elapsed_ms >= 2000 && this.trafficInterval < 5;
 				this.trafficFailures = 0;
 				const unmapped = this.rates && Object.entries(sample.counters).some(([key, [mac, down]]) =>
 					!mac && down > (baseline.counters[key]?.[1] ?? 0));
 				this.trafficMessage = unmapped && sample.warning ? '流量分载开启，部分下载未匹配'
 					: sample.warning || (unmapped ? '部分下载流量未匹配到设备' : '');
+				if (this.slowSample)
+					this.trafficMessage += ' 采样较慢，下次刷新间隔 5 秒。';
 			}
 			catch (error) {
 				if (this.trafficTimer !== timer || this.trafficPaused)
@@ -1768,7 +1877,8 @@ return view.extend({
 			counts[device.presence]++;
 			if (device.network === 'default')
 				counts.default++;
-			counts[device.effective]++;
+			if (device.presence === 'online')
+				counts[device.effective]++;
 		}
 		for (const [key, count] of Object.entries(counts))
 			this.statValues[key].textContent = String(count);
@@ -1776,7 +1886,7 @@ return view.extend({
 		const rows = devices.filter(device =>
 			(this.followMode !== 'only' || this.followed.has(device.mac)) &&
 			(!this.presenceFilter || device.presence === this.presenceFilter) &&
-			(!this.networkFilter || device.network === this.networkFilter) &&
+			(!this.networkFilter || device.network === this.networkFilter || 'effective-' + device.effective === this.networkFilter) &&
 			(!this.zoneFilter || (device.zone || 'unknown') === this.zoneFilter) &&
 			(!this.sourceFilter || device.source === this.sourceFilter) &&
 			(!this.connectionFilter || device.connection === this.connectionFilter ||
@@ -2015,7 +2125,9 @@ return view.extend({
 			}
 		}, [
 			E('option', { value: '' }, '全部'),
-			...Object.entries(networkLabels).map(([value, label]) => E('option', { value }, label))
+			...Object.entries(networkLabels).map(([value, label]) => E('option', { value }, label)),
+			E('option', { value: 'effective-allowed' }, '最终允许'),
+			E('option', { value: 'effective-restricted' }, '最终禁止')
 		]);
 		networkSelect.value = this.networkFilter;
 		networkSelect.disabled = this.working;
@@ -2062,8 +2174,8 @@ return view.extend({
 		const refresh = this.refreshButton = E('button', {
 			type: 'button',
 			class: 'btn cbi-button device-access-control',
-			click: () => this.refreshDevices()
-		}, [toolbarIcon('refresh-cw'), '刷新设备列表']);
+			click: () => this.checkRules()
+		}, [toolbarIcon('refresh-cw'), '刷新设备与规则']);
 		refresh.disabled = this.working || !!this.refreshing;
 		const autoRefresh = E('input', {
 			type: 'checkbox', role: 'switch',
@@ -2106,15 +2218,28 @@ return view.extend({
 			['online', '在线'],
 			['offline', '离线'],
 			['default', networkLabels.default],
-			['allowed', networkLabels.allowed],
-			['restricted', networkLabels.restricted]
+			['allowed', '在线·允许'],
+			['restricted', '在线·禁止']
 		].map(([key, label]) => {
-			const value = E('dd');
+			const value = E('button', { type: 'button', class: 'da-stat-filter', 'aria-label': '筛选' + label,
+				disabled: this.working ? '' : null, click: () => {
+					if (this.followMode === 'only')
+						this.setFollowMode('pinned');
+					this.search = search.value = '';
+					this.sourceFilter = sourceSelect.value = '';
+					this.zoneFilter = zoneSelect.value = '';
+					this.connectionFilter = connectionSelect.value = ['wired', 'wireless'].includes(key) ? key : '';
+					this.presenceFilter = presenceSelect.value = key === 'offline' ? 'offline' :
+						['total', 'default'].includes(key) ? '' : 'online';
+					this.networkFilter = networkSelect.value = key === 'default' ? key :
+						['allowed', 'restricted'].includes(key) ? 'effective-' + key : '';
+					this.drawTable();
+				} });
 			this.statValues[key] = value;
 			return E('div', { class: 'device-access-stat', 'data-tone': key }, [
 				E('span', { class: 'device-access-stat-icon', 'aria-hidden': 'true' },
 					key === 'default' ? toolbarIcon('sliders-horizontal') : null),
-				E('dt', label), value
+				E('dt', label), E('dd', [value])
 			]);
 		}));
 		this.table = E('table', { class: state.enabled ? 'table' : 'table device-access-policy-off' });
@@ -2175,7 +2300,12 @@ return view.extend({
 				E('div', { class: 'device-access-settings-fields' }, [
 					E('div', { class: 'device-access-toolbar' }, [
 						E('label', { class: 'device-access-checkbox', for: 'device-access-enabled' }, [enabled, '启用联网控制']),
-						this.policyStatus
+						this.policyStatus,
+						E('button', { type: 'button', class: 'btn cbi-button', disabled: this.working ? '' : null,
+							click: () => this.checkRules() }, '重新检查'),
+						...(!this.readonly && ['rules_missing', 'snapshot_missing', 'rules_drifted'].includes(state.rule_status)
+							? [E('button', { type: 'button', class: 'btn cbi-button', disabled: this.working || this.stale ? '' : null,
+								click: () => this.checkRules(true) }, '修复规则')] : [])
 					]),
 					E('div', { class: 'da-setting' }, [
 						E('label', { for: 'device-access-mode' }, '默认模式'),
@@ -2191,14 +2321,14 @@ return view.extend({
 				'检测到旧版联网控制草稿。' + (this.hasPending || this.hasUnsavedEdits() ? '请先处理当前更改。' : '导入或删除后，点击应用生效。'),
 				...[true, false].map(restore => E('button', {
 					type: 'button', class: 'btn cbi-button', click: () => this.migrateDraft(restore),
-					disabled: this.working || this.hasPending || this.hasUnsavedEdits() ? '' : null
+					disabled: this.working || (this.hasPending && !(restore && this.retryImport)) || this.hasUnsavedEdits() ? '' : null
 				}, restore ? '导入旧草稿' : '删除旧草稿'))
 			])] : []),
-			...(state.migration ? [E('div', { class: 'device-access-warning' },
-				'无法确认防火墙已按列表执行联网规则。请核对默认模式和设备名单，访客也会按这些规则联网。确认后点击「应用」。'
+			...(needsApply(state) ? [E('div', { class: 'device-access-warning' },
+				'无法确认防火墙已按列表执行联网规则。请核对默认模式和设备名单，访客也会按这些规则联网。确认后点击「保存并应用」。'
 				+ (state.legacy_nikki ? '迁移时会清理插件生成的旧版 Nikki 规则，服务可用时重启一次。' : ''))] : []),
 			...(this.saveError ? [E('div', { class: 'device-access-warning', role: 'alert' }, [
-				E('span', [`自动保存失败。${this.saveError} `]),
+				E('span', [`保存失败。${this.saveError} `]),
 				E('button', {
 					type: 'button', class: 'btn cbi-button', disabled: this.working ? '' : null,
 					click: () => this.saveEdits()
@@ -2259,15 +2389,57 @@ return view.extend({
 
 	setWorking(working, stage) {
 		this.working = working;
-		if (!working && this.saveAfterWork) {
-			this.saveAfterWork = false;
-			if (this.hasUnsavedEdits())
-				return this.saveEdits();
-		}
 		this.updateLogControls();
 		this.draw();
 		if (stage)
 			this.showProgress({ stage });
+	},
+
+	async checkRevision() {
+		if (!this.state.rule_status || this.working || this.stale || this.checkingRevision)
+			return;
+		const state = this.state;
+		this.checkingRevision = true;
+		try {
+			const current = checkReply(await getRevision());
+			if (state === this.state && current.revision !== state.revision) {
+				this.stale = true;
+				this.updateFooter();
+			}
+		}
+		catch (error) { /* Retry on the next interval. */ }
+		finally { this.checkingRevision = false; }
+	},
+
+	async checkRules(repair = false) {
+		if (this.working || (repair && (this.readonly || this.stale ||
+			!window.confirm('按已生效的配置重新加载联网规则？页面中的修改仍需另行保存并应用。'))))
+			return;
+		this.setWorking(true, repair ? '正在修复并校验运行规则' : '正在检查运行规则');
+		try {
+			if (repair)
+				checkReply(await repairRules(this.state.revision));
+			if (!this.hasUnsavedEdits()) {
+				await this.reloadEditor();
+				this.stale = false;
+			}
+			else {
+				const [state, devices] = await Promise.all([waitForSync(getStatus), this.readDevices()]);
+				this.stale = state.revision !== this.state.revision;
+				if (!this.stale)
+					this.state = state;
+				this.devices = devices;
+			}
+		}
+		catch (error) {
+			this.state.rule_status = 'check_failed';
+			this.state.migration = true;
+			ui.addNotification(null, E('p', [error.message]), 'warning');
+		}
+		finally {
+			this.setWorking(false);
+			this.refreshLogs();
+		}
 	},
 
 	scheduleOnlineRefresh() {
@@ -2359,11 +2531,13 @@ return view.extend({
 	},
 
 	async finishChanges(reset) {
-		if (this.working || this.readonly || (!reset && this.hasUnsavedEdits()))
+		if (this.working || this.readonly || (!reset && this.stale))
+			return;
+		if (!reset && this.hasUnsavedEdits() && !await this.saveEdits())
 			return;
 		this.setWorking(true, '正在检查待应用的更改');
 		try {
-			if (!reset && this.state.migration && !this.changes.device_access?.length)
+			if (!reset && needsApply(this.state) && !this.changes.device_access?.length)
 				await this.stage(this.editorPolicy(), []);
 			const changes = await uci.changes();
 			if (!sameData(this.changes.device_access, changes.device_access)) {
@@ -2378,13 +2552,14 @@ return view.extend({
 						ui.changes.displayChanges();
 					return;
 				}
-				if (this.hasPending && !window.confirm(`重置联网控制${ownDHCP ? '和本页的 DHCP 静态绑定' : ''}的更改？`))
+				if ((this.hasPending || this.hasUnsavedEdits()) && !window.confirm(`重置联网控制${ownDHCP ? '和本页的 DHCP 静态绑定' : ''}的更改？`))
 					return;
 				if (ownDHCP)
 					await revertConfig('dhcp');
 				if (changes.device_access?.length)
 					await revertConfig('device_access');
 				await this.reloadEditor();
+				this.stale = false;
 				this.showApprovalNotice('已重置本页更改。');
 				return;
 			}
@@ -2397,6 +2572,8 @@ return view.extend({
 			if (this.enabled && this.mode === 'deny' && ![...this.selections.whitelist].some(mac => !this.records.removed[mac]) &&
 				!window.confirm('目前没有设备设置为联网。默认禁网后仍可访问 LuCI。继续应用吗？'))
 				return;
+			if (this.state.rule_status && checkReply(await getRevision()).revision !== this.state.revision)
+				throw new Error('配置版本已变化，请核对待应用更改并刷新页面。');
 			if (ownDHCP)
 				await this.bindingPlan(this.bindingChanges.bindings);
 			ui.changes.apply(true);
@@ -2414,6 +2591,8 @@ return view.extend({
 		this.state = state;
 		this.devices = devices;
 		this.config = config;
+		this.completedBindings = null;
+		this.retryImport = false;
 		this.setChanges(changes);
 		this.resetEditor();
 	},
@@ -2426,19 +2605,38 @@ return view.extend({
 	},
 
 	async stage(policy, bindings, removeDraft = false) {
+		// A retry can include a successfully acknowledged prefix of a draft import.
+		if (this.completedBindings?.length) {
+			const completed = this.completedBindings;
+			if (!completed.every((item, i) => sameData(item, bindings[i])))
+				throw new Error('有部分绑定已保存，请核对后重试原操作或重置。');
+			await this.bindingPlan(completed.map(item => ({ ...item, replace: true })));
+			bindings = bindings.slice(completed.length);
+		}
 		const [config, before, { devices, plan }] = await Promise.all([
 			uci.callLoad('device_access'), uci.changes(), bindings.length ? this.bindingPlan(bindings) : { plan: [] }
 		]);
 		if (!sameData(sessionPolicy(config), sessionPolicy(this.config)) || config.main.revision !== this.config.main.revision ||
 			!sameData(config.draft, this.config.draft))
 			throw new Error('联网控制配置已更新，请刷新页面后重试。');
-		const update = !sameData(sessionPolicy(config), policy) || (this.state.migration && !removeDraft);
+		const update = !sameData(sessionPolicy(config), policy) || (needsApply(this.state) && !removeDraft);
 		if (update || bindings.length) {
 			checkReply(await validatePolicy(this.state.revision, policy, bindings));
 		}
 		this.setChanges(before);
 		const previous = this.bindingChanges;
 		const written = [];
+		const rememberBindings = changes => {
+			if (written.length) {
+				const rows = (changes.dhcp || []).slice(before.dhcp?.length || 0).filter(row => written.includes(row[1]));
+				if (rows.length)
+					session.setLocalData('device-access-dhcp', {
+						rows: [...(previous?.rows || []), ...rows],
+						// Once saved, recheck the chosen addresses on apply even if the client has left.
+						bindings: [...(previous?.bindings || []), ...bindings.slice(0, written.length).map(({ mac, ip, zone, name }) => ({ mac, ip, zone, name, replace: true }))]
+					});
+			}
+		};
 		try {
 			if (update)
 				await stagePolicy(config, policy, this.state.revision);
@@ -2462,33 +2660,40 @@ return view.extend({
 			const [changes, savedConfig] = await Promise.all([
 				uci.changes(), update || removeDraft ? uci.callLoad('device_access') : config
 			]);
-			if (written.length) {
-				const rows = (changes.dhcp || []).slice(before.dhcp?.length || 0).filter(row => written.includes(row[1]));
-				if (rows.length)
-					session.setLocalData('device-access-dhcp', {
-						rows: [...(previous?.rows || []), ...rows],
-						// Once saved, recheck the chosen addresses on apply even if the client has left.
-						bindings: [...(previous?.bindings || []), ...bindings.map(({ mac, ip, zone, name }) => ({ mac, ip, zone, name, replace: true }))]
-					});
-			}
+			rememberBindings(changes);
 			this.setChanges(changes);
 			this.config = savedConfig;
+			this.completedBindings = null;
 			if (devices)
 				this.devices = devices;
 		}
 		catch (error) {
 			// rpcd can accept an earlier write before a later call fails. Never
 			// revert a shared package automatically or hide a partial save.
-			const changes = await uci.changes();
+			const [changes, actual] = await Promise.all([uci.changes(), uci.callLoad('device_access')]);
+			rememberBindings(changes);
 			this.setChanges(changes);
-			if (!sameData(before.device_access, changes.device_access) || !sameData(before.dhcp, changes.dhcp))
-				throw new Error(`部分更改已保存，请先核对 LuCI 更改列表并刷新页面。${error.message}`);
+			const policyChanged = !sameData(before.device_access, changes.device_access);
+			const dhcpChanged = !sameData(before.dhcp, changes.dhcp);
+			if (policyChanged || dhcpChanged) {
+				const accepted = sameData(sessionPolicy(actual), policy) && sameData(actual.draft, config.draft) &&
+					actual.main.revision === (update ? String(Number(this.state.revision) + 1) : config.main.revision);
+				if (!accepted || (dhcpChanged && !written.length))
+					throw new Error(`部分修改已暂存，请先核对 LuCI 更改列表并刷新页面。${error.message}`);
+				this.config = actual;
+				if (written.length)
+					this.completedBindings = [...(this.completedBindings || []), ...bindings.slice(0, written.length)];
+				const progress = bindings.length ? `DHCP 已完成 ${written.length}/${bindings.length} 项。` : '';
+				const partial = new Error(`设备配置已暂存，${progress}可重试未完成的操作。${error.message}`);
+				partial.policySaved = true;
+				throw partial;
+			}
 			throw error;
 		}
 	},
 
 	async migrateDraft(restore) {
-		if (this.working || this.readonly || this.hasUnsavedEdits() || this.hasPending)
+		if (this.working || this.readonly || this.hasUnsavedEdits() || (this.hasPending && !(restore && this.retryImport)))
 			return;
 		const { draft } = this.state;
 		if (!window.confirm(restore ? '将旧版草稿转入 LuCI 待应用列表？' : '将删除旧版草稿加入 LuCI 待应用列表？'))
@@ -2496,9 +2701,11 @@ return view.extend({
 		this.setWorking(true, '正在处理旧版草稿');
 		try {
 			await this.stage(restore ? draft.policy : this.editorPolicy(), restore ? draft.bindings : [], true);
+			this.retryImport = false;
 			this.resetEditor();
 		}
 		catch (error) {
+			this.retryImport = restore && this.hasPending && sameData(sessionPolicy(this.config), draft.policy);
 			ui.addNotification(null, E('p', [error.message]), 'danger');
 		}
 		finally {
@@ -2509,8 +2716,6 @@ return view.extend({
 	async saveEdits(onSaveError) {
 		if (this.working || this.readonly || !this.hasUnsavedEdits())
 			return;
-		window.clearTimeout(this.saveTimer);
-		this.saveTimer = null;
 		this.setWorking(true, '正在保存到 LuCI');
 		try {
 			await this.stage(this.editorPolicy(), this.operations.filter(Boolean));

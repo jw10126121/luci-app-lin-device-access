@@ -247,7 +247,7 @@ function renew() {
 
 // Reserve a log entry under the sampling lock, but release it before
 // writing the persistent log. All browsers share the timestamp in RAM.
-function diagnostic(start, failed) {
+function diagnostic(start, acquired, failed) {
 	let now = uptime();
 	if (!failed && now - start < 2)
 		return;
@@ -256,8 +256,8 @@ function diagnostic(start, failed) {
 	if (last && now - +last < 300)
 		return;
 	if (fs.writefile(path, '' + now))
-		return sprintf('/usr/libexec/rpcd/device_access traffic_issue %d %d %d',
-			failed ? 1 : 0, int((now - start) * 1000), remaining() > 0 ? 1 : 0);
+		return sprintf('/usr/libexec/rpcd/device_access traffic_issue %d %d %d %d',
+			failed ? 1 : 0, int((now - start) * 1000), remaining() > 0 ? 1 : 0, int((acquired - start) * 1000));
 }
 
 function request() {
@@ -291,10 +291,11 @@ try {
 	else if (action == 'sample') {
 		let start = uptime();
 		let guard = lock();
+		let acquired = uptime();
 		let result, failure;
 		try { result = request(); }
 		catch (e) { failure = e; }
-		let report = diagnostic(start, !!failure);
+		let report = diagnostic(start, acquired, !!failure);
 		if (failure) {
 			// Retry from a fresh ruleset on the next poll.
 			try { stop(); } catch (cleanup) { warn(cleanup.message, '\n'); }
@@ -305,6 +306,8 @@ try {
 		if (failure)
 			die(failure.message);
 		delete result.checked;
+		result.elapsed_ms = int((uptime() - start) * 1000);
+		result.lock_ms = int((acquired - start) * 1000);
 		print(result, '\n');
 	}
 	else if (action == 'reload') {

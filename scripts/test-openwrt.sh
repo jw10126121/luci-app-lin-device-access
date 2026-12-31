@@ -52,6 +52,11 @@ helper=/usr/libexec/device-access-firewall
 first=$("$helper" update)
 [ "$first" = changed ]
 "$helper" check
+attempt=0
+while [ "$attempt" -lt 100 ]; do
+    attempt=$((attempt + 1))
+    "$helper" check
+done
 second=$("$helper" update)
 [ -z "$second" ]
 sed -i 's/:80/:8080/' /etc/config/uhttpd
@@ -59,6 +64,15 @@ if "$helper" check; then exit 1; fi
 "$helper" update
 nft -n list chain inet device_access limited | grep -q 'dport 8080'
 nft delete table inet device_access
+status=0
+"$helper" check || status=$?
+[ "$status" = 10 ]
+"$helper" upgrade
+"$helper" check
+rm -f /var/run/device-access.rules
+status=0
+"$helper" check || status=$?
+[ "$status" = 12 ]
 "$helper" update
 "$helper" check
 OPENWRT

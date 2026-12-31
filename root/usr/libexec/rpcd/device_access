@@ -43,14 +43,14 @@ access_log() (
 		flock -xn 8 || exit 1
 		shift
 	elif [ "$1" = mismatch ]; then
-		local last uptime stamp=/var/run/device-access-mismatch
+		local last uptime stamp=/var/run/device-access-${3:-mismatch}
 		flock -xn 8 || exit 0
 		read -r uptime _ </proc/uptime
 		if [ -r "$stamp" ] && read -r last <"$stamp" && [ "$((${uptime%%.*} - last))" -lt 300 ]; then
 			exit 0
 		fi
 		printf '%s\n' "${uptime%%.*}" >"$stamp"
-		shift
+		set -- "$2" "$4"
 	else
 		flock -x 8 || exit 1
 	fi
@@ -100,7 +100,7 @@ traffic_issue() {
 	[ "$3" = 1 ] && active='未到期'
 	read -r load _ </proc/loadavg
 	available="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)"
-	log_event WARN "实时网速采样${result}，耗时 $2 毫秒，统计${active}，1 分钟平均负载 ${load:-未知}，可用内存 ${available:-未知} MiB。"
+	log_event WARN "实时网速采样${result}，耗时 $2 毫秒，其中等待锁 ${4:-0} 毫秒，统计${active}，1 分钟平均负载 ${load:-未知}，可用内存 ${available:-未知} MiB。"
 }
 
 log_context() {
@@ -336,24 +336,40 @@ policy() {
 		if get "nikki.$rule" >/dev/null; then legacy_nikki=1; fi
 	done
 	# Reload compares the live rules under fw4.lock after reconciling includes.
-	case "$1" in status|upgrade) ;; *) return 0 ;; esac
+	case "$1" in status|upgrade|repair) ;; *) return 0 ;; esac
 	migration=0
-	case "$legacy_main_mode" in allow|deny) ;; *) migration=1 ;; esac
-	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ]; then
-		migration=1
-	elif [ "$enabled" = 1 ]; then
-		if [ "$(get device_access.main.backend)" != nft ] || ! policy_include_active; then
-			migration=1
-		elif ! policy_rules_active; then
-			migration=1
-			# Only log an observed failure during a status read. A reload is
-			# expected to see the previous rules until it applies the new ones.
-			if [ "$1" = status ]; then
-				access_log mismatch WARN "状态检查未能确认运行规则与生效配置一致（配置版本 $revision）。请检查规则及防火墙是否正在重载。" >&2 || :
-			fi
-		fi
-	elif [ "$(get firewall.device_access_nft.path)" = "$approval_firewall" ] || ! policy_rules_active; then
-		migration=1
+	rule_status=healthy
+	[ "$enabled" = 1 ] || rule_status=disabled
+	case "$legacy_main_mode" in allow|deny) ;; *) rule_status=legacy ;; esac
+	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ] || [ "$rule_status" = legacy ]; then
+		rule_status=legacy
+	elif [ "$enabled" = 1 ] && [ "$(get device_access.main.backend)" != nft ]; then
+		rule_status=legacy
+	elif { [ "$enabled" = 1 ] && ! policy_include_active; } ||
+	     { [ "$enabled" = 0 ] && [ "$(get firewall.device_access_nft.path)" = "$approval_firewall" ]; }; then
+		rule_status=include_mismatch
+	elif policy_rules_active; then
+		return 0
+	else
+		case "$?" in
+			10) rule_status=rules_missing ;;
+			11) rule_status=rules_drifted ;;
+			12) rule_status=snapshot_missing ;;
+			*) rule_status=check_failed ;;
+		esac
+	fi
+	migration=1
+	if [ "$1" = status ]; then
+		local reason
+		case "$rule_status" in
+			legacy) reason='需要迁移旧版配置' ;;
+			include_mismatch) reason='防火墙加载配置不匹配' ;;
+			rules_missing) reason='运行规则缺失' ;;
+			rules_drifted) reason='运行规则与配置不一致' ;;
+			snapshot_missing) reason='规则校验快照缺失' ;;
+			check_failed) reason='读取防火墙状态失败，请稍后重新检查' ;;
+		esac
+		access_log mismatch WARN "$rule_status" "$reason（$rule_status），配置版本 $revision，启用 $enabled，模式 $mode。" >&2 || :
 	fi
 }
 
@@ -370,6 +386,28 @@ policy_rules_active() {
 	"$approval_firewall" check 2>/dev/null
 }
 
+# The caller holds the configuration lock. Recheck under the firewall lock
+# before repairing, even if the browser just saw a mismatch.
+repair_policy() {
+	local config operation
+	exec 8>/var/run/fw4.lock || fail '无法获取防火墙锁'
+	flock -xn 8 || fail '防火墙正在重载，请稍后重试'
+	for config in device_access firewall uhttpd; do check_clean "$config"; done
+	policy repair
+	[ "$expected_revision" = "$revision" ] || fail '配置已更新，请刷新页面'
+	case "$rule_status" in
+		rules_missing|rules_drifted|snapshot_missing)
+			log_event INFO "开始手动修复 $rule_status，配置版本 $revision。"
+			operation=update
+			if [ "$enabled" = 1 ]; then operation=upgrade; fi
+			"$approval_firewall" "$operation" 8>&- 9>&- >&2 || fail '无法安全更新规则，请核对访客策略及网络接口'
+			policy_rules_active || fail '更新后校验失败，请重新检查'
+			log_context '手动修复完成，运行规则校验通过' ;;
+		healthy|disabled) ;;
+		*) fail '当前状态无法直接修复，请重新检查' ;;
+	esac
+}
+
 upgrade_policy() {
 	[ "$(get /etc/config/device_access.main.enabled)" = 1 ] || return 0
 	exec 8>/var/run/fw4.lock || return 1
@@ -379,6 +417,7 @@ upgrade_policy() {
 	check_clean uhttpd
 	policy upgrade
 	[ "$migration" = 1 ] || return 0
+	[ "$rule_status" != check_failed ] || return 1
 	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ] ||
 	   [ "$(get device_access.main.backend)" != nft ] ||
 	   ! policy_include_active ||
@@ -491,6 +530,10 @@ EOF_DRAFT_PARSE
 		fi
 	fi
 	json_add_boolean migration "$migration"
+	json_add_string rule_status "$rule_status"
+	if [ "$enabled" = 1 ] && [ -r /var/run/device-access-traffic.health ]; then
+		json_add_string health "$(cat /var/run/device-access-traffic.health)"
+	fi
 	json_add_boolean legacy_firewall "$legacy_firewall"
 	json_add_boolean legacy_nikki "$legacy_nikki"
 	if [ -n "$job" ]; then json_add_string job "$job"; fi
@@ -1300,22 +1343,44 @@ case "$1" in
 		log_context '路由器开机启动联网控制服务' "$version"
 		;;
 	health) access_log health "$2" "$3" || logger -t device_access "$2 $3" ;;
-	traffic_issue) traffic_issue "$2" "$3" "$4" >&2 ;;
+	traffic_issue) traffic_issue "$2" "$3" "$4" "$5" >&2 ;;
 	reload) reload_policy >&2 ;;
 	upgrade)
 		upgrade_policy >&2
 		;;
 	list)
-		printf '%s\n' '{"status":{},"connections":{},"traffic":{},"set_traffic":{"enabled":false},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":"","guest_dhcp":false},"validate":{"revision":"","policy":{},"bindings":[]},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
+		printf '%s\n' '{"status":{},"revision":{},"dns_check":{},"repair":{"revision":""},"connections":{},"traffic":{},"set_traffic":{"enabled":false},"logs":{},"save_log_settings":{"days":"","kib":"","connections_interval":"","logs_interval":"","guest_dhcp":false},"validate":{"revision":"","policy":{},"bindings":[]},"clear_logs":{},"result":{"job":""},"update_check":{},"update_start":{"version":""}}'
 		;;
 	call)
 		case "$2" in
 			connections) reply_connections; exit ;;
+			dns_check)
+				command -v timeout >/dev/null && command -v nslookup >/dev/null || fail '系统缺少 timeout 或 nslookup'
+				if timeout 4 nslookup openwrt.org >/dev/null 2>&1; then
+					printf '{"ok":true,"resolved":true}\n'
+				else
+					access_log mismatch WARN dns '路由器主动 DNS 检查未能解析 openwrt.org。' >&2 || :
+					printf '{"ok":true,"resolved":false}\n'
+				fi
+				exit ;;
 			traffic) umask 077; exec ucode "$traffic_script.uc" sample ;;
 			logs) reply_logs; exit ;;
 		esac
 		exec 9>/var/lock/devices_wan_access.lock || fail '无法获取联网控制锁'
 		case "$2" in
+			revision)
+				current="$(get /etc/config/device_access.main.revision)" || fail '无法读取配置版本'
+				unsigned_number "$current" || fail '无效的配置版本'
+				printf '{"ok":true,"revision":"%s"}\n' "$current"
+				;;
+			repair)
+				flock -xn 9 || fail '正在同步配置，请稍后重试'
+				log_action='手动修复运行规则'
+				json_load "$(cat)" || fail '无法读取修复请求'
+				parse_revision
+				repair_policy
+				printf '{"ok":true}\n'
+				;;
 			status)
 				if ! flock -sn 9; then busy; exit; fi
 				policy status

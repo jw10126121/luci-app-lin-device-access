@@ -73,6 +73,7 @@ function remember(data) {
 	}
 
 	let changed = false;
+	let now = int(split(fs.readfile('/proc/uptime'), ' ')[0]);
 	for (let mac in keys({ ...ipv4, ...data.connections })) {
 		let link = data.connections[mac];
 		let last = history[mac];
@@ -82,11 +83,14 @@ function remember(data) {
 			continue;
 		let ssid = link == 'wireless' ? (data.ssids[mac] || '') : '';
 		let zone = data.zones[mac];
+		let seen = data.online[mac] ? now : last?.seen;
+		if (last?.seen != null && now - last.seen < 60)
+			seen = last.seen;
 		let ip = ipv4[mac] || (last?.zone == zone ? last?.ip : null);
-		if (last && last.link == link && last.ssid == ssid && last.zone == zone && last.ip == ip)
+		if (last && last.link == link && last.ssid == ssid && last.zone == zone && last.ip == ip && last.seen == seen)
 			continue;
 		delete history[mac];
-		history[mac] = { link, ssid, zone, ip };
+		history[mac] = { link, ssid, zone, ip, seen };
 		changed = true;
 	}
 	if (changed) {
@@ -103,11 +107,14 @@ function remember(data) {
 	data.last_connections = {};
 	data.last_ssids = {};
 	data.last_ips = {};
+	data.last_seen = {};
 	for (let mac, last in history) {
 		if (last.ip)
 			data.last_ips[mac] = last.ip;
 		if (data.online[mac])
 			continue;
+		if (last.seen != null)
+			data.last_seen[mac] = int((now - last.seen) / 60);
 		if (last.link)
 			data.last_connections[mac] = last.link;
 		if (last.ssid)
