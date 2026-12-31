@@ -14,7 +14,10 @@ function table() {
 		set: { name, type: 'ether_addr', elem: name === 'allowed' ? [other, mac] : [] }
 	}));
 	function chain(name, ...rules) {
-		nftables.push({ chain: { name } }, ...rules.map(expr => ({ rule: { chain: name, expr } })));
+		const chain = { name };
+		if (['prerouting', 'forward'].includes(name))
+			Object.assign(chain, { hook: name, type: 'filter', policy: 'accept', prio: name === 'forward' ? -1 : -300 });
+		nftables.push({ chain }, ...rules.map(expr => ({ rule: { chain: name, expr } })));
 	}
 	for (const name of ['prerouting', 'forward', 'lan_prerouting', 'lan_forward', 'limited'])
 		chain(name, [{ counter: {} }]);
@@ -48,6 +51,21 @@ test('policy checks detect drift even when chains and sets still exist', { skip:
 		assert.equal(result.status, expected ? 0 : 1);
 	}
 	check(table(), true);
+	const modified = table();
+	modified.nftables.find(item => item.chain?.name === 'forward').chain.prio = 0;
+	check(modified, false);
+	function snapshot(data) {
+		const out = spawnSync('ucode', [script, 'snapshot'], { input: JSON.stringify(data), encoding: 'utf8' });
+		assert.equal(out.status, 0, out.stderr);
+		return out.stdout;
+	}
+	const live = table(), baseline = snapshot(live);
+	assert.equal(snapshot(modified), 'drift');
+	const expr = live.nftables.find(item => item.rule?.chain === 'limited').rule.expr;
+	expr[0].counter = { packets: 15, bytes: 1234 };
+	assert.equal(snapshot(live), baseline);
+	expr.push({ drop: null });
+	assert.notEqual(snapshot(live), baseline);
 	// A single missing client and a completely empty allowlist both leave
 	// all the named sets and policy chains in place.
 	for (const [name, entries] of [['allowed', [other]], ['allowed', []], ['blocked', [mac]], ['archived', [mac]]]) {

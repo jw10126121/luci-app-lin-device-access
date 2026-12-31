@@ -27,6 +27,15 @@ function clientDevices() {
 	return devices;
 }
 
+function tablePresent() {
+	return index(split(readCommand('exec nft list tables inet'), '\n'), 'table inet device_access_traffic') >= 0;
+}
+
+// Terse, stateless output excludes dynamic set members and their counters.
+function tableLayout(rules) {
+	return rules + readCommand('exec nft -n -s -t list table inet device_access_traffic');
+}
+
 function configure(enable, check) {
 	let rules = 'add table inet device_access_traffic\ndelete table inet device_access_traffic\n';
 	if (enable) {
@@ -66,10 +75,26 @@ function configure(enable, check) {
 			}
 		}\n`;
 	}
+	let path = runtime + '.rules';
+	if (!check) {
+		let present = tablePresent();
+		if (!enable && !present) {
+			fs.unlink(path);
+			return;
+		}
+		if (enable && present && fs.readfile(path) === tableLayout(rules))
+			return;
+	}
 	let pipe = fs.popen(check ? 'exec nft -c -f -' : 'exec nft -f -', 'w');
 	pipe.write(rules);
 	if (pipe.close() != 0)
 		die('无法更新实时网速统计规则');
+	if (check)
+		return;
+	if (enable)
+		fs.writefile(path, tableLayout(rules));
+	else
+		fs.unlink(path);
 }
 
 function readCommand(cmd) {
@@ -174,14 +199,27 @@ function watch() {
 	let owner = fs.open(runtime + '.timer', 'we');
 	if (!owner.lock('xn'))
 		return;
+	let retries = [2, 5, 15, 30], attempt = 0, deadline;
 	while (true) {
 		let guard = lock();
-		let delay = remaining();
+		let expires = fs.readfile(runtime + '.expires');
+		if (expires !== deadline) {
+			deadline = expires;
+			attempt = 0;
+		}
+		let delay = +expires - uptime();
 		if (delay <= 0) {
 			let failure, report;
-			if (fs.stat(runtime + '.expires')) {
+			if (expires != null) {
 				try { stop(); } catch (e) { failure = e; }
+				if (failure && attempt < length(retries)) {
+					guard.close();
+					sleep(retries[attempt++] * 1000);
+					continue;
+				}
 				report = idleReport(!!failure);
+				if (report && attempt)
+					report[3] = failure ? '实时网速到期，重试后仍无法清理临时统计规则。' : '实时网速到期，重试后已清理临时统计规则。';
 			}
 			owner.close();
 			guard.close();
@@ -271,9 +309,10 @@ try {
 	}
 	else if (action == 'reload') {
 		let guard = lock();
-		fs.unlink(runtime + '.json');
-		if (remaining() > 0)
+		if (remaining() > 0) {
+			fs.unlink(runtime + '.json');
 			configure(true);
+		}
 		else
 			stop();
 		guard.close();

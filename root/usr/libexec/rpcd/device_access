@@ -157,15 +157,19 @@ add_log_settings() {
 	json_close_object
 }
 
+read_refresh_settings() {
+	current_connections="$(get device_access.refresh.connections_interval)"
+	current_logs="$(get device_access.refresh.logs_interval)"
+	in_range "$current_connections" 5 300 || current_connections=30
+	in_range "$current_logs" 5 300 || current_logs=10
+}
+
 add_refresh_settings() {
-	local connections_interval logs_interval
-	connections_interval="$(get device_access.refresh.connections_interval)"
-	logs_interval="$(get device_access.refresh.logs_interval)"
-	in_range "$connections_interval" 5 300 || connections_interval=30
-	in_range "$logs_interval" 5 300 || logs_interval=10
+	local current_connections current_logs
+	read_refresh_settings
 	json_add_object refresh_settings
-	json_add_int connections "$connections_interval"
-	json_add_int logs "$logs_interval"
+	json_add_int connections "$current_connections"
+	json_add_int logs "$current_logs"
 	json_close_object
 }
 
@@ -199,32 +203,42 @@ save_log_settings() {
 	log_action='保存全局设置'
 	packages=device_access
 	check_clean device_access
-	prepare_change
-	if ! uci set device_access.logs=log_settings ||
-	   ! uci set "device_access.logs.days=$days" ||
-	   ! uci set "device_access.logs.kib=$kib"; then
-		abort_change '无法保存日志设置'
-	fi
+	local retention=0 refresh=0 current_connections current_logs message=''
+	log_limits
+	if [ "$days" != "$log_days" ] || [ "$kib" != "$log_kib" ]; then retention=1; fi
 	if [ "$change_refresh" = 1 ]; then
-		if ! uci set device_access.refresh=refresh_settings ||
-		   ! uci set "device_access.refresh.connections_interval=$connections_interval" ||
-		   ! uci set "device_access.refresh.logs_interval=$logs_interval"; then
-			abort_change '无法保存刷新间隔'
-		fi
+		read_refresh_settings
+		if [ "$connections_interval" != "$current_connections" ] || [ "$logs_interval" != "$current_logs" ]; then refresh=1; fi
 	fi
 	if [ -n "$guest_dhcp" ]; then
-		uci set device_access.bindings=bindings && uci set "device_access.bindings.guest=$guest_dhcp" ||
-			abort_change '无法保存访客网 DHCP 设置'
+		local current_guest=0
+		if [ "$(get device_access.bindings.guest)" = 1 ]; then current_guest=1; fi
+		if [ "$guest_dhcp" = "$current_guest" ]; then guest_dhcp=''; fi
 	fi
-	commit_device_access '无法提交全局设置'
-	case "$guest_dhcp" in
-		1) log_event INFO '已开启访客网 DHCP 静态绑定。' ;;
-		0) log_event INFO '已关闭访客网 DHCP 静态绑定，已有绑定保留。' ;;
-	esac
-	if [ "$change_refresh" = 1 ]; then
-		log_event INFO "已更新刷新与日志设置。连接状态每 ${connections_interval} 秒刷新，日志每 ${logs_interval} 秒刷新。日志保留 ${days} 天，最多 ${kib} KiB。"
-	else
-		log_event INFO "已更新日志设置。保留 ${days} 天，最多 ${kib} KiB。"
+	if [ "$retention" = 1 ] || [ "$refresh" = 1 ] || [ -n "$guest_dhcp" ]; then
+		prepare_change
+		if [ "$retention" = 1 ]; then
+			uci set device_access.logs=log_settings &&
+				uci set "device_access.logs.days=$days" && uci set "device_access.logs.kib=$kib" ||
+				abort_change '无法保存日志设置'
+			message="日志保留 $days 天，最多 $kib KiB。"
+		fi
+		if [ "$refresh" = 1 ]; then
+			uci set device_access.refresh=refresh_settings &&
+				uci set "device_access.refresh.connections_interval=$connections_interval" &&
+				uci set "device_access.refresh.logs_interval=$logs_interval" || abort_change '无法保存刷新间隔'
+			message="${message}连接状态每 $connections_interval 秒刷新，日志每 $logs_interval 秒刷新。"
+		fi
+		if [ -n "$guest_dhcp" ]; then
+			uci set device_access.bindings=bindings && uci set "device_access.bindings.guest=$guest_dhcp" ||
+				abort_change '无法保存访客网 DHCP 设置'
+			case "$guest_dhcp" in
+				1) message="${message}已开启访客网 DHCP 静态绑定。" ;;
+				0) message="${message}已关闭访客网 DHCP 静态绑定，已有绑定保留。" ;;
+			esac
+		fi
+		commit_device_access '无法提交全局设置'
+		log_event INFO "$message"
 	fi
 	json_init
 	json_add_boolean ok 1
@@ -321,6 +335,8 @@ policy() {
 	for rule in $nikki_rules; do
 		if get "nikki.$rule" >/dev/null; then legacy_nikki=1; fi
 	done
+	# Reload compares the live rules under fw4.lock after reconciling includes.
+	case "$1" in status|upgrade) ;; *) return 0 ;; esac
 	migration=0
 	case "$legacy_main_mode" in allow|deny) ;; *) migration=1 ;; esac
 	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ]; then
@@ -336,7 +352,7 @@ policy() {
 				access_log mismatch WARN "状态检查未能确认运行规则与生效配置一致（配置版本 $revision）。请检查规则及防火墙是否正在重载。" >&2 || :
 			fi
 		fi
-	elif nft list table inet device_access >/dev/null 2>&1; then
+	elif [ "$(get firewall.device_access_nft.path)" = "$approval_firewall" ] || ! policy_rules_active; then
 		migration=1
 	fi
 }
@@ -351,8 +367,7 @@ policy_include_active() {
 }
 
 policy_rules_active() {
-	nft -j list table inet device_access 2>/dev/null |
-		ucode /usr/libexec/device-access-policy.uc check 2>/dev/null
+	"$approval_firewall" check 2>/dev/null
 }
 
 upgrade_policy() {
@@ -362,7 +377,7 @@ upgrade_policy() {
 	check_clean device_access
 	check_clean firewall
 	check_clean uhttpd
-	policy
+	policy upgrade
 	[ "$migration" = 1 ] || return 0
 	if [ "$legacy_firewall" = 1 ] || [ "$legacy_nikki" = 1 ] ||
 	   [ "$(get device_access.main.backend)" != nft ] ||
@@ -1183,15 +1198,12 @@ sync_approval() (
 	exec 8>/var/run/fw4.lock || exit 1
 	flock -x 8 || exit 1
 	"$approval_firewall" "$@" 8>&- 9>&- || exit 1
-	if [ "$1" = update ] && [ "$requested" = 1 ]; then
-		policy_rules_active || exit 1
-	fi
 )
 
 # procd receives config.change after both a LuCI commit and a rollback.
 # Read the current policy on every event, independent of the initiating page.
 reload_policy() {
-	local config include_path
+	local config include_path result
 	log_action='同步联网控制规则'
 	exec 9>/var/lock/devices_wan_access.lock || fail '无法获取联网控制锁'
 	flock -x 9 || fail '无法获取联网控制锁'
@@ -1229,8 +1241,10 @@ reload_policy() {
 			restart_nikki >&2 || abort_change 'Nikki 未能重启或加载代理规则'
 		fi
 	fi
-	sync_approval update >&2 || fail '无法同步联网控制规则，请检查配置并重新应用'
-	log_context '已按生效配置同步联网控制规则'
+	result="$(sync_approval update)" || fail '无法同步联网控制规则，请检查配置并重新应用'
+	if [ "$result" = changed ] || [ -n "$packages" ]; then
+		log_context '已按生效配置同步联网控制规则'
+	fi
 }
 
 next_step() {

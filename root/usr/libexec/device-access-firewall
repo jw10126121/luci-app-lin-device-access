@@ -79,8 +79,13 @@ mac_policy() {
 }
 
 stop_flow_offload() {
-	local rules handle
-	nft list flowtable inet fw4 ft >/dev/null 2>&1 || return 0
+	local rules handle error
+	if ! error="$(LC_ALL=C nft list flowtable inet fw4 ft 2>&1)"; then
+		case "$error" in
+			*'No such file or directory'*) return 0 ;;
+			*) echo "$error" >&2; return 1 ;;
+		esac
+	fi
 	rules="$(nft -a list chain inet fw4 forward)" || return 1
 	# The standard fw4 rule can re-enrol established traffic from either
 	# direction. Remove it and clear the flowtable in the same transaction.
@@ -166,19 +171,63 @@ NFT
 NFT
 }
 
+# Compare both the generated policy and its last verified kernel representation.
+# A missing baseline (boot, upgrade) costs one rebuild. Never trust it alone.
+runtime_state() {
+	local tables snapshot
+	tables="$(nft list tables inet)" || return 1
+	if ! printf '%s\n' "$tables" | grep -qx 'table inet device_access'; then
+		echo absent
+	elif [ "$enabled" = 0 ]; then
+		echo present
+	else
+		snapshot="$(nft -j list table inet device_access)" || return 1
+		printf '%s\n' "$snapshot" | ucode /usr/libexec/device-access-policy.uc snapshot
+	fi
+}
+
 load_rules() (
-	local batch offload_commands=''
+	local batch offload_commands='' desired live cache=/var/run/device-access.rules
+	umask 077
 	if [ "$enabled" = 1 ]; then
 		offload_commands="$(stop_flow_offload)" || return 1
 	fi
-	umask 077
+	desired="$(ruleset)" || return 1
+	if [ "$1" != preflight ]; then
+		live="$(runtime_state)" || return 1
+		if [ "$enabled" = 0 ]; then
+			[ "$live" != absent ] || return 0
+		elif [ -z "$offload_commands" ] && [ -r "$cache" ] &&
+		     printf '%s\n%s\n' "$desired" "$live" | cmp -s - "$cache"; then
+			return 0
+		fi
+		[ "$1" != check ] || return 1
+	fi
 	batch="$(mktemp /tmp/device-access-rules.XXXXXX)" || return 1
 	trap 'rm -f "$batch"' EXIT
-	{
-		printf '%s\n' "$offload_commands" &&
-		ruleset
-	} >"$batch" || return 1
-	nft "$@" -f "$batch"
+	printf '%s\n%s\n' "$offload_commands" "$desired" >"$batch" || return 1
+	if [ "$1" = preflight ]; then
+		nft -c -f "$batch"
+		return $?
+	fi
+	nft -f "$batch" || return 1
+	live="$(runtime_state)" || return 1
+	if [ "$enabled" = 1 ]; then
+		case "$live" in ''|absent|drift) return 1 ;; esac
+		if [ -n "$offload_commands" ]; then
+			offload_commands="$(stop_flow_offload)" && [ -z "$offload_commands" ] || return 1
+		fi
+		# Use a sibling file so replacing the baseline stays atomic even if
+		# /tmp and /var/run are on separate filesystems.
+		local replacement
+		replacement="$(mktemp "$cache.XXXXXX")" || return 1
+		trap 'rm -f "$batch" "$replacement"' EXIT
+		printf '%s\n%s\n' "$desired" "$live" >"$replacement" && mv -f "$replacement" "$cache" || return 1
+	else
+		[ "$live" = absent ] || return 1
+		rm -f "$cache"
+	fi
+	if [ "$1" = update ]; then echo changed; fi
 )
 
 # The policy helper validates and formats the MACs before emitting JSON.
@@ -209,7 +258,7 @@ case "$1" in
 		read_scope && [ -n "$lan_devices" ] || exit 1
 		enabled=1
 		policy_mode=deny
-		load_rules -c
+		load_rules preflight
 		exit $?
 		;;
 esac
@@ -232,4 +281,4 @@ if [ "$1" = upgrade ]; then
 	fi
 fi
 
-load_rules
+load_rules "$1"

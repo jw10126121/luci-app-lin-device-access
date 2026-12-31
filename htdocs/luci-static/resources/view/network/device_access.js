@@ -2284,12 +2284,14 @@ return view.extend({
 	},
 
 	async refreshOnline() {
+		const previous = this.devices;
+		const current = () => previous === this.devices && !this.working && !this.refreshing && this.content.isConnected;
 		const request = this.onlineRequest = Promise.all([this.readConnections(), readDiscovery(), getInterfaces().catch(() => null)]);
 		try {
 			const [next, discovery, interfaces] = await request;
 			if (interfaces)
 				next.subnets = interfaceSubnets(interfaces);
-			if (this.working || this.refreshing || !this.content.isConnected)
+			if (!current())
 				return;
 			Object.assign(next, discovery, { leaseError: !discovery.leases });
 			const changed = Object.keys(next).some(key => !sameData(next[key], this.devices[key]));
@@ -2299,6 +2301,8 @@ return view.extend({
 				this.updateDeviceView();
 		}
 		catch (error) {
+			if (!current())
+				return;
 			this.devices.connectionError = true;
 			this.connectionError.hidden = false;
 		}

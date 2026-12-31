@@ -71,8 +71,15 @@ function restricts(expr, name) {
 function active(policy, snapshot) {
 	let chains = {}, sets = {};
 	for (let item in snapshot.nftables) {
-		if (item.chain)
+		if (item.chain) {
+			let chain = item.chain;
+			if (chain.name == 'prerouting' || chain.name == 'forward') {
+				if (chain.hook != chain.name || chain.type != 'filter' || chain.policy != 'accept' ||
+				    chain.prio !== (chain.name == 'prerouting' ? -300 : -1))
+					return false;
+			}
 			chains[item.chain.name] = [];
+		}
 		if (item.rule)
 			push(chains[item.rule.chain], item.rule.expr);
 		if (item.set)
@@ -104,9 +111,26 @@ function active(policy, snapshot) {
 }
 
 let policy = readPolicy();
-if (ARGV[0] == 'check') {
-	if (policy.enabled != '1' || !active(policy, json(fs.stdin.read('all'))))
+if (ARGV[0] == 'check' || ARGV[0] == 'snapshot') {
+	let snapshot = json(fs.stdin.read('all'));
+	if (policy.enabled != '1' || !active(policy, snapshot)) {
+		if (ARGV[0] == 'snapshot') {
+			print('drift');
+			exit(0);
+		}
 		exit(1);
+	}
+	if (ARGV[0] == 'snapshot') {
+		// Keep handles, hooks and every expression, ignoring only live counters.
+		for (let item in snapshot.nftables) {
+			if (item.set?.elem)
+				sort(item.set.elem);
+			for (let expr in item.rule?.expr)
+				if (expr.counter)
+					expr.counter = {};
+		}
+		print(snapshot);
+	}
 }
 else
 	print(policy, '\n');

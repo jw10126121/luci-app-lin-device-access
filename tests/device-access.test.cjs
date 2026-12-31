@@ -215,6 +215,80 @@ test('a delayed device refresh cannot undo a reset or a newer save', async () =>
 	assert.equal(view.refreshButton.disabled, false);
 });
 
+test('late online replies and errors cannot overwrite a newer device list', async () => {
+	for (const fail of [false, true]) {
+		const view = new Function('rpc', 'view', source)(
+			{ declare: () => async () => null }, { extend: methods => methods });
+		let finish;
+		const response = new Promise((resolve, reject) => { finish = fail ? reject : resolve; });
+		Object.assign(view, { devices: {}, content: { isConnected: true }, connectionError: { hidden: true },
+			readConnections: () => response });
+		const loading = view.refreshOnline();
+		view.devices = { zones: { [mac]: 'guest' } };
+		finish(fail ? new Error('timeout') : { zones: { [mac]: 'lan' } });
+		await loading;
+		assert.deepEqual(view.devices, { zones: { [mac]: 'guest' } });
+		assert.equal(view.connectionError.hidden, true);
+		assert.equal(view.onlineRequest, null);
+	}
+});
+
+// Run the actual editor and staging logic against a LuCI session in memory.
+function policySession() {
+	const id = 'device_020000000001';
+	const config = {
+		main: { enabled: '1', mode: 'allow', revision: '12', backend: 'nft', whitelist: [other, mac] },
+		[id]: { '.type': 'device', mac, hostname: 'old' }
+	};
+	const calls = [];
+	const rpc = { declare: ({ method }) => async () => {
+		calls.push(method);
+		return { ok: true };
+	} };
+	const uci = {
+		callLoad: async () => structuredClone(config), changes: async () => ({}),
+		async callSet(pkg, section, values) {
+			calls.push([pkg, section, values]);
+			Object.assign(config[section], values);
+		}
+	};
+	const view = new Function('rpc', 'view', 'uci', 'L', 'window', source)(rpc,
+		{ extend: methods => methods }, uci, { toArray: value => [].concat(value ?? []) }, { clearTimeout() {} });
+	Object.assign(view, { config: structuredClone(config), state: { revision: '12' }, setChanges() {} });
+	view.resetEditor();
+	return { view, calls, config, id };
+}
+
+test('an unchanged editor with reordered MACs skips validation and UCI writes', async () => {
+	const { view, calls } = policySession();
+	await view.stage(view.editorPolicy(), []);
+	assert.deepEqual(calls, []);
+});
+
+test('renaming a device stages its name and revision only, even after retry', async () => {
+	const { view, calls, id } = policySession();
+	view.records.names[mac] = 'new';
+	await view.stage(view.editorPolicy(), []);
+	await view.stage(view.editorPolicy(), []);
+	assert.deepEqual(calls, ['validate', ['device_access', id, { hostname: 'new' }],
+		['device_access', 'main', { revision: '13' }]]);
+});
+
+test('a requested rule repair can stage a revision even with identical settings', async () => {
+	const { view, calls } = policySession();
+	view.state.migration = true;
+	await view.stage(view.editorPolicy(), []);
+	assert.deepEqual(calls, ['validate', ['device_access', 'main', { revision: '13' }]]);
+});
+
+test('a newer revision in another session blocks an outdated editor before writing', async () => {
+	const { view, calls, config } = policySession();
+	config.main.revision = '13';
+	view.mode = 'deny';
+	await assert.rejects(view.stage(view.editorPolicy(), []), /配置已更新/);
+	assert.deepEqual(calls, []);
+});
+
 test('pending policy and stale firewall do not show a green enabled status', () => {
 	const view = new Function('rpc', 'view', source)({ declare() {} }, { extend: methods => methods });
 	const status = { dataset: {} };

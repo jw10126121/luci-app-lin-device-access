@@ -26,6 +26,8 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - name: 验证配置同步、网速统计和防火墙规则
+        run: bash scripts/test-openwrt.sh "${{ matrix.version }}"
       - name: 构建安装包
         env:
           OPENWRT_VERSION: ${{ matrix.version }}
