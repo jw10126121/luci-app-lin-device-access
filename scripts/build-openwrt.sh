@@ -23,7 +23,7 @@ fi
 if (( EUID == 0 )); then
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential bzip2 ca-certificates curl file gawk gettext git libncurses-dev \
+        aria2 build-essential bzip2 ca-certificates curl file gawk gettext git libncurses-dev \
         libssl-dev pkg-config python3 python3-setuptools rsync time unzip wget zlib1g-dev zstd
     workspace="$(mktemp -d)"
     trap 'rm -rf "$workspace"' EXIT
@@ -40,7 +40,8 @@ build_package() (
     version="$1"
     extension="$2"
     output="$repo/dist/openwrt-$version"
-    url="https://downloads.openwrt.org/releases/$version/targets/x86/64"
+    target="releases/$version/targets/x86/64"
+    url="https://downloads.openwrt.org/$target"
     temp="$(mktemp -d)"
     trap 'rm -rf "$temp"' EXIT
 
@@ -57,7 +58,11 @@ build_package() (
         printf 'The OpenWrt %s SDK was not found in sha256sums.\n' "$version" >&2
         exit 1
     fi
-    curl -fsSL --http1.1 --retry 3 --retry-all-errors --connect-timeout 15 "$url/$archive" -o "$archive"
+    # Keep completed pieces when a large SDK transfer is interrupted.
+    aria2c --continue=true --file-allocation=none --max-connection-per-server=4 \
+        --split=4 --connect-timeout=15 --timeout=45 --max-tries=5 --retry-wait=5 \
+        --show-console-readout=false --summary-interval=30 --out="$archive" \
+        "$url/$archive" "https://mirrors.tuna.tsinghua.edu.cn/openwrt/$target/$archive"
     awk -v name="*$archive" '$2 == name' sha256sums | sha256sum -c -
     tar --zstd -xf "$archive"
     cd "${archive%.tar.zst}"
