@@ -95,12 +95,32 @@ log_event() {
 }
 
 traffic_issue() {
-	local result='耗时过长' active='无有效期限' load available
-	[ "$1" = 1 ] && result='失败'
+	local kind="$1" result active='无有效期限' load available
+	case "$kind" in
+		0|slow) kind=slow; result='耗时过长' ;;
+		1|read) kind=read; result='读取失败' ;;
+		lock) result='等待锁超时' ;;
+		timeout) result='执行超时' ;;
+		rules) result='统计规则异常' ;;
+		*) return 1 ;;
+	esac
 	[ "$3" = 1 ] && active='未到期'
 	read -r load _ </proc/loadavg
 	available="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)"
-	log_event WARN "实时网速采样${result}，耗时 $2 毫秒，其中等待锁 ${4:-0} 毫秒，统计${active}，1 分钟平均负载 ${load:-未知}，可用内存 ${available:-未知} MiB。"
+	access_log mismatch WARN "traffic-$kind" "实时网速采样${result}，耗时 $2 毫秒，其中等待锁 ${4:-0} 毫秒，统计${active}，1 分钟平均负载 ${load:-未知}，可用内存 ${available:-未知} MiB。" >&2 || :
+}
+
+# Linux exposes uptime in hundredths. Prefix the fraction to avoid octal math.
+uptime_ms() {
+	local seconds fraction
+	[ -r /proc/uptime ] && IFS='. ' read -r seconds fraction _ </proc/uptime || return 1
+	echo $((seconds * 1000 + (1$fraction - 100) * 10))
+}
+
+elapsed_ms() {
+	local now
+	[ -n "$1" ] && now="$(uptime_ms)" || return 1
+	echo $((now - $1))
 }
 
 log_context() {
@@ -501,6 +521,17 @@ reply_policy_fields() {
 	reply_records "$6" "$7"
 }
 
+health_text() {
+	local now sampled description
+	if read -r now _ </proc/uptime && read -r sampled description < /var/run/device-access-traffic.health &&
+	   unsigned_number "$sampled" && [ -n "$description" ] &&
+	   [ "$sampled" -le "${now%%.*}" ] && [ "$((${now%%.*} - sampled))" -le 30 ]; then
+		printf '%s' "$description"
+	else
+		printf '%s' '系统采样已过期，等待后台刷新。'
+	fi
+}
+
 reply_status() {
 	local line namespace mac ip replace zone name
 	reset_requested
@@ -532,7 +563,7 @@ EOF_DRAFT_PARSE
 	json_add_boolean migration "$migration"
 	json_add_string rule_status "$rule_status"
 	if [ "$enabled" = 1 ] && [ -r /var/run/device-access-traffic.health ]; then
-		json_add_string health "$(cat /var/run/device-access-traffic.health)"
+		json_add_string health "$(health_text)"
 	fi
 	json_add_boolean legacy_firewall "$legacy_firewall"
 	json_add_boolean legacy_nikki "$legacy_nikki"
@@ -1105,9 +1136,9 @@ set_traffic() {
 		fail '网速统计的防火墙配置名称已被占用'
 	fi
 	exec 7>/var/run/device-access-traffic.lock || fail '无法锁定网速统计'
-	flock -x 7 || fail '无法锁定网速统计'
+	flock -xn 7 || fail '网速统计正忙，请稍后重试'
 	if [ "$enable" = 1 ]; then action=check; else action=stop; fi
-	ucode "$traffic_script.uc" "$action" >&2 || fail '无法更新网速统计，请检查 LAN 接口和 nftables 支持'
+	ucode "$traffic_script.uc" "$action" 7>&- 8>&- 9>&- >&2 || fail '无法更新网速统计，请检查 LAN 接口和 nftables 支持'
 	# Only the fw4 include is persistent. Leave access policy drafts untouched.
 	if ! {
 		if [ "$enable" = 1 ]; then
@@ -1246,7 +1277,8 @@ sync_approval() (
 # procd receives config.change after both a LuCI commit and a rollback.
 # Read the current policy on every event, independent of the initiating page.
 reload_policy() {
-	local config include_path result
+	local config include_path result started elapsed
+	started="$(uptime_ms)" || started=''
 	log_action='同步联网控制规则'
 	exec 9>/var/lock/devices_wan_access.lock || fail '无法获取联网控制锁'
 	flock -x 9 || fail '无法获取联网控制锁'
@@ -1284,10 +1316,28 @@ reload_policy() {
 			restart_nikki >&2 || abort_change 'Nikki 未能重启或加载代理规则'
 		fi
 	fi
-	result="$(sync_approval update)" || fail '无法同步联网控制规则，请检查配置并重新应用'
+	result="$(sync_approval update)" || {
+		elapsed="$(elapsed_ms "$started")" || elapsed=''
+		fail "无法同步联网控制规则${elapsed:+（耗时 $elapsed 毫秒）}，请检查配置并重新应用"
+	}
+	elapsed="$(elapsed_ms "$started")" || elapsed=''
 	if [ "$result" = changed ] || [ -n "$packages" ]; then
-		log_context '已按生效配置同步联网控制规则'
+		log_context "已按生效配置同步联网控制规则${elapsed:+，耗时 $elapsed 毫秒}"
+	elif [ "${elapsed:-0}" -ge 2000 ]; then
+		access_log mismatch WARN slow-sync "核对联网控制规则耗时 $elapsed 毫秒，运行规则未变更。" >&2 || :
 	fi
+}
+
+timed_connections() {
+	local started elapsed result
+	started="$(uptime_ms)" || started=''
+	reply_connections
+	result=$?
+	elapsed="$(elapsed_ms "$started")" || elapsed=''
+	if [ "${elapsed:-0}" -ge 2000 ]; then
+		access_log mismatch WARN slow-connections "设备发现耗时 $elapsed 毫秒。" >&2 || :
+	fi
+	return "$result"
 }
 
 next_step() {
@@ -1353,7 +1403,7 @@ case "$1" in
 		;;
 	call)
 		case "$2" in
-			connections) reply_connections; exit ;;
+			connections) timed_connections; exit ;;
 			dns_check)
 				command -v timeout >/dev/null && command -v nslookup >/dev/null || fail '系统缺少 timeout 或 nslookup'
 				if timeout 4 nslookup openwrt.org >/dev/null 2>&1; then

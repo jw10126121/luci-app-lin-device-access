@@ -33,7 +33,7 @@ done
 node --test tests/*.test.cjs
 
 # Execute the actual helper and nft binary inside a disposable network namespace.
-cp root/usr/libexec/device-access-{firewall,policy.uc,traffic.uc} "$root/usr/libexec/"
+cp root/usr/libexec/device-access-{firewall,policy.uc,traffic,traffic.uc} "$root/usr/libexec/"
 sudo unshare --net chroot "$root" /bin/sh -e <<'OPENWRT'
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 touch /dev/null
@@ -47,9 +47,17 @@ UCI
 printf "config uhttpd 'main'\n list listen_http '0.0.0.0:80'\n" >/etc/config/uhttpd
 echo '{"zones":[{"name":"lan","match_devices":["br-lan"]},{"name":"guest","match_devices":["br-guest"]}]}' >/var/run/fw4.state
 nft add table inet fw4
-# Exercise the full script, including ucode's declaration order, without a sampler.
+# A reload only marks statistics for review. The switch preflight must leave
+# the live rules untouched, and stopping must also consume the reload marker.
+/usr/libexec/device-access-traffic
+test -f /var/run/device-access-traffic.reload
+ucode /usr/libexec/device-access-traffic.uc check
+if nft list table inet device_access_traffic >/dev/null 2>&1; then exit 1; fi
 nft add table inet device_access_traffic
 ucode /usr/libexec/device-access-traffic.uc stop
+test ! -e /var/run/device-access-traffic.reload
+test ! -e /var/run/device-access-traffic.batch
+test ! -e /var/run/device-access-traffic.output
 tables=$(nft list tables inet)
 if echo "$tables" | grep -qx 'table inet device_access_traffic'; then exit 1; fi
 ucode /usr/libexec/device-access-traffic.uc stop

@@ -1,3 +1,4 @@
 #!/bin/sh
-# fw4 sources script includes under its own lock. Statistics are optional.
-ucode /usr/libexec/device-access-traffic.uc reload || logger -t device-access '无法恢复实时网速统计'
+# fw4 holds its own lock. Coalesce reloads without waiting for a sampler.
+# The next authorized poll rechecks the layout. The idle timer still cleans up.
+touch /var/run/device-access-traffic.reload || logger -t device-access '无法标记待复核的网速统计规则'

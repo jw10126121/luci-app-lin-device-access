@@ -5,6 +5,7 @@ import { cursor } from 'uci';
 const runtime = '/var/run/device-access-traffic';
 const timeout = 12;
 const cacheTTL = 0.75; // Below the fastest selectable interval (1 second).
+let sampleDeadline, issue = 'read';
 
 function uptime() {
 	return +split(fs.readfile('/proc/uptime'), ' ')[0];
@@ -27,10 +28,27 @@ function clientDevices() {
 	return devices;
 }
 
-function readCommand(cmd) {
-	let pipe = fs.popen(cmd);
-	let data = pipe.read('all');
-	if (pipe.close() != 0)
+// ucode's system() kills the direct child on timeout. Use exec so the child
+// is nft/ip itself. All callers hold the statistics lock, including the switch.
+function commandBudget(limit) {
+	if (sampleDeadline == null)
+		return limit;
+	let left = int((sampleDeadline - uptime()) * 1000);
+	if (left <= 0) {
+		issue = 'timeout';
+		die('网速采样超时');
+	}
+	return left < limit ? left : limit;
+}
+
+function readCommand(cmd, limit) {
+	let path = runtime + '.output';
+	let status = system(cmd + ' >' + path, commandBudget(limit ?? 3000));
+	let data = status === 0 ? fs.readfile(path) : null;
+	fs.unlink(path);
+	if (status == -9)
+		issue = 'timeout';
+	if (data == null)
 		die('无法读取网速统计数据');
 	return data;
 }
@@ -45,6 +63,7 @@ function tableLayout(rules) {
 }
 
 function configure(enable, check) {
+	issue = 'rules';
 	let rules = 'add table inet device_access_traffic\ndelete table inet device_access_traffic\n';
 	if (enable) {
 		let ingress = '', egress = '', local = '', forwarded = '';
@@ -93,10 +112,14 @@ function configure(enable, check) {
 		if (enable && present && fs.readfile(path) === tableLayout(rules))
 			return;
 	}
-	let pipe = fs.popen(check ? 'exec nft -c -f -' : 'exec nft -f -', 'w');
-	pipe.write(rules);
-	if (pipe.close() != 0)
+	let batch = runtime + '.batch', budget = commandBudget(3000);
+	let status = fs.writefile(batch, rules) == length(rules)
+		? system((check ? 'exec nft -c -f ' : 'exec nft -f ') + batch, budget) : null;
+	fs.unlink(batch);
+	if (status !== 0) {
+		issue = status == -9 ? 'timeout' : 'rules';
 		die('无法更新实时网速统计规则');
+	}
 	if (check)
 		return;
 	if (enable)
@@ -116,8 +139,8 @@ function clientInterface(devices, name) {
 function neighbors() {
 	let devices = clientDevices();
 	let addresses = {};
-	for (let line in split(readCommand('exec ip neigh show'), '\n')) {
-		let entry = match(trim(line), /^(\S+) dev (\S+) lladdr ([0-9a-f:]{17}) .*\b(REACHABLE|STALE|DELAY|PROBE|PERMANENT|NOARP)$/i);
+	for (let line in split(readCommand('exec ip neigh show', 2000), '\n')) {
+		let entry = match(trim(line), /^([^ ]+) dev ([^ ]+) lladdr ([0-9a-f:]{17}) (.* )?(REACHABLE|STALE|DELAY|PROBE|PERMANENT|NOARP)$/i);
 		if (!entry || !clientInterface(devices, entry[2]))
 			continue;
 		let ip = entry[1], mac = lc(entry[3]);
@@ -146,8 +169,10 @@ function sample(previous) {
 			counters[key] = set.name == 'tx' ? [lc(key), 0, bytes] : [addresses[key], bytes, 0];
 		}
 	}
-	if (sets != 3 || handle == null)
+	if (sets != 3 || handle == null) {
+		issue = 'rules';
 		die('统计规则不完整，请重新开启实时网速');
+	}
 	let result = { ok: true, time, generation: trim(fs.readfile('/proc/sys/kernel/random/boot_id')) + ':' + handle, counters };
 	if (previous && previous.generation == result.generation && time - previous.checked < 10) {
 		result.checked = previous.checked;
@@ -156,19 +181,26 @@ function sample(previous) {
 	}
 	else {
 		result.checked = time;
-		if (system('exec nft list flowtable inet fw4 ft >/dev/null 2>&1') == 0)
+		if (system('exec nft list flowtable inet fw4 ft >/dev/null 2>&1', commandBudget(1000)) == 0)
 			result.warning = '检测到流量分载，部分流量可能未计入网速。';
 	}
 	return result;
 }
 
-// Serialize cache misses, expiry, fw4 reload and the switch's UCI commit.
+// Serialize cache misses, expiry and the switch's UCI commit.
 // Close on exec so the timer never inherits the request's lock.
 function lock() {
 	let file = fs.open(runtime + '.lock', 'we');
-	if (!file || !file.lock('x'))
+	if (!file)
 		die('无法锁定网速统计');
-	return file;
+	for (let i = 0; i <= 20; i++) {
+		if (file.lock('xn'))
+			return file;
+		if (i < 20)
+			sleep(50);
+	}
+	file.close();
+	return null;
 }
 
 function remaining() {
@@ -179,6 +211,7 @@ function stop() {
 	configure(false);
 	fs.unlink(runtime + '.expires');
 	fs.unlink(runtime + '.json');
+	fs.unlink(runtime + '.reload');
 }
 
 // Record completed idle cleanups, never individual requests. Reserve the
@@ -202,6 +235,12 @@ function watch() {
 	let retries = [2, 5, 15, 30], attempt = 0, deadline;
 	while (true) {
 		let guard = lock();
+		if (!guard) {
+			// A sampler may have renewed while seeing this timer as its owner.
+			// Keep the single timer alive until we can recheck under the lock.
+			sleep(2000);
+			continue;
+		}
 		let expires = fs.readfile(runtime + '.expires');
 		if (expires !== deadline) {
 			deadline = expires;
@@ -234,6 +273,11 @@ function watch() {
 	}
 }
 
+function extendDeadline() {
+	if (!fs.writefile(runtime + '.expires', '' + (uptime() + timeout)))
+		die('无法更新网速计时器');
+}
+
 function renew() {
 	let owner = fs.open(runtime + '.timer', 'we');
 	if (owner.lock('xn')) {
@@ -241,23 +285,16 @@ function renew() {
 		if (system('ucode /usr/libexec/device-access-traffic.uc watch </dev/null >/dev/null 2>&1 &') != 0)
 			die('无法启动网速计时器');
 	}
-	if (!fs.writefile(runtime + '.expires', '' + (uptime() + timeout)))
-		die('无法更新网速计时器');
+	extendDeadline();
 }
 
-// Reserve a log entry under the sampling lock, but release it before
-// writing the persistent log. All browsers share the timestamp in RAM.
-function diagnostic(start, acquired, failed) {
+// rpcd rate-limits each class under its own nonblocking log lock.
+function diagnostic(start, acquired, failure) {
 	let now = uptime();
-	if (!failed && now - start < 2)
+	if (!failure && now - start < 2)
 		return;
-	let path = runtime + '.diagnosed';
-	let last = fs.readfile(path);
-	if (last && now - +last < 300)
-		return;
-	if (fs.writefile(path, '' + now))
-		return sprintf('/usr/libexec/rpcd/device_access traffic_issue %d %d %d %d',
-			failed ? 1 : 0, int((now - start) * 1000), remaining() > 0 ? 1 : 0, int((acquired - start) * 1000));
+	return sprintf('exec /usr/libexec/rpcd/device_access traffic_issue %s %d %d %d',
+		failure ? issue : 'slow', int((now - start) * 1000), remaining() > 0 ? 1 : 0, int((acquired - start) * 1000));
 }
 
 function request() {
@@ -266,7 +303,10 @@ function request() {
 	if (config?.path != '/usr/libexec/device-access-traffic' || config.enabled == '0')
 		return { ok: true, enabled: false };
 
-	let active = remaining() > 0;
+	// Consume before checking the layout. A concurrent reload leaves a new
+	// marker for the next poll, even if this one has already read fw4.state.
+	let recheck = fs.unlink(runtime + '.reload');
+	let active = remaining() > 0 && !recheck;
 	let previous = null;
 	if (active) {
 		let cached = fs.readfile(runtime + '.json');
@@ -279,8 +319,12 @@ function request() {
 		return previous;
 	if (!active)
 		configure(true);
+	issue = 'read';
 	let result = sample(previous);
 	fs.writefile(runtime + '.json', sprintf('%J', result));
+	// Browsers wait up to ten seconds *after* receiving a sample.
+	if (remaining() < timeout - 0.5)
+		extendDeadline();
 	return result;
 }
 
@@ -290,35 +334,32 @@ try {
 		watch();
 	else if (action == 'sample') {
 		let start = uptime();
+		sampleDeadline = start + 5;
 		let guard = lock();
 		let acquired = uptime();
+		if (!guard) {
+			issue = 'lock';
+			system(diagnostic(start, acquired, true), 500);
+			die('网速统计锁等待超时');
+		}
 		let result, failure;
 		try { result = request(); }
 		catch (e) { failure = e; }
 		let report = diagnostic(start, acquired, !!failure);
 		if (failure) {
-			// Retry from a fresh ruleset on the next poll.
-			try { stop(); } catch (cleanup) { warn(cleanup.message, '\n'); }
+			// Do not run more nft commands after exhausting the sample budget.
+			fs.unlink(runtime + '.json');
+			fs.writefile(runtime + '.reload', '1');
 		}
 		guard.close();
 		if (report)
-			system(report);
+			system(report, 500);
 		if (failure)
 			die(failure.message);
 		delete result.checked;
 		result.elapsed_ms = int((uptime() - start) * 1000);
 		result.lock_ms = int((acquired - start) * 1000);
 		print(result, '\n');
-	}
-	else if (action == 'reload') {
-		let guard = lock();
-		if (remaining() > 0) {
-			fs.unlink(runtime + '.json');
-			configure(true);
-		}
-		else
-			stop();
-		guard.close();
 	}
 	// The switch holds the lock until its UCI commit is complete.
 	else if (action == 'check')
@@ -330,7 +371,8 @@ try {
 }
 catch (err) {
 	if (ARGV[0] == 'sample')
-		print({ ok: false, error: '无法读取实时网速，请检查防火墙或重新开启统计。' }, '\n');
+		print({ ok: false, error: issue == 'lock' ? '网速统计正忙，请稍后重试。' :
+			issue == 'timeout' ? '网速采样超时，请稍后重试。' : '无法读取实时网速，请检查防火墙或重新开启统计。' }, '\n');
 	else {
 		warn(err.message, '\n');
 		exit(1);

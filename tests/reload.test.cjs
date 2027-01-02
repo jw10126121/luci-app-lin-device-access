@@ -279,3 +279,84 @@ test('manual repair verifies live rules and refuses stale or unreadable state', 
 	assert.equal(simulate(t, ['stale'], { initial: 0 }, /配置已更新/).writes, 0);
 	assert.equal(simulate(t, ['repair'], { initial: 0, pending: 'device_access.main.enabled=0' }, /未提交/).writes, 0);
 });
+
+function runRPC(t, body, status = 0) {
+	const cwd = mkdtempSync(join(tmpdir(), 'device-rpc-'));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const isolated = functions.replaceAll('/var/run/', './').replaceAll('/var/lock/', './')
+		.replaceAll('/proc/', './').replaceAll('/etc/device-access', './logs');
+	const result = spawnSync('/bin/sh', ['-c', isolated + '\n' + body], { cwd, encoding: 'utf8', timeout: 5000 });
+	assert.equal(result.status, status, result.stderr);
+	return result;
+}
+
+test('fw4 coalesces statistics reloads without running ucode or waiting on the sampler', t => {
+	const include = readFileSync('root/usr/libexec/device-access-traffic', 'utf8').replaceAll('/var/run/', './');
+	const out = runRPC(t, `
+		ucode() { exit 2; }
+		flock() { exit 3; }
+		for n in 1 2; do
+			${include}
+		done
+		test -f device-access-traffic.reload
+	`);
+	assert.equal(out.stdout, '');
+});
+
+test('a busy statistics switch fails before executing nft or committing UCI', t => {
+	const out = runRPC(t, `
+		flock() { [ "$2" != 7 ] || { [ "$1" = -xn ] && return 1; exit 2; }; }
+		json_load() { :; }; json_is_a() { :; }; json_get_var() { enable=1; }
+		get() { return 1; }; check_clean() { :; }
+		ucode() { exit 3; }; uci() { exit 4; }
+		fail() { echo "$*"; exit 1; }
+		set_traffic </dev/null
+	`, 1);
+	assert.match(out.stdout, /网速统计正忙/);
+});
+
+test('health snapshots expire after 30 seconds and reject old formats and future times', t => {
+	const out = runRPC(t, `
+		echo '100.08 0.00' > uptime
+		uptime_ms
+		for entry in '70 current state' '69 stale' '101 future' 'old format'; do
+			echo "$entry" > device-access-traffic.health
+			health_text; echo
+		done
+	`);
+	const lines = out.stdout.trim().split('\n');
+	assert.deepEqual(lines.slice(0, 2), ['100080', 'current state']);
+	assert.equal(lines.length, 5);
+	for (const line of lines.slice(2)) assert.match(line, /已过期/);
+});
+
+test('slow discovery preserves RPC output and status and logs only at the threshold', t => {
+	const out = runRPC(t, `
+		access_log() { echo "$3 $4"; }
+		reply_connections() { echo '{"ok":true}'; echo "$end 0" > uptime; return 7; }
+		for end in 11.99 12.00; do
+			echo '10.00 0' > uptime
+			timed_connections
+			[ "$?" -eq 7 ] || exit 1
+		done
+	`);
+	assert.equal(out.stdout, '{"ok":true}\n{"ok":true}\n');
+	assert.equal(out.stderr.trim(), 'slow-connections 设备发现耗时 2000 毫秒。');
+});
+
+test('statistics warnings are rate-limited by cause across sessions', t => {
+	const out = runRPC(t, `
+		flock() { [ "$1" = -xn ]; }
+		get() { return 1; }
+		echo '0.27 0.11 0.12' > loadavg
+		echo 'MemAvailable: 20480 kB' > meminfo
+		echo '30.00 0' > uptime
+		for kind in lock lock timeout rules read slow; do traffic_issue "$kind" 1000 1 990; done
+		echo '330.00 0' > uptime
+		traffic_issue lock 1000 1 990
+		cat "$event_log"
+	`);
+	assert.equal(out.stdout.trim().split('\n').length, 6, out.stderr);
+	assert.equal(out.stdout.match(/等待锁超时/g).length, 2);
+	for (const issue of ['执行超时', '统计规则异常', '读取失败', '耗时过长']) assert.ok(out.stdout.includes(issue));
+});

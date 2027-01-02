@@ -438,3 +438,106 @@ test('diagnosis distinguishes the source of permission and active default routes
 	assert.equal(model.uplinks({ interface: [{ interface: 'wan6', up: true, route, 'dns-server': ['::1'] },
 		{ interface: 'wan', up: false, route }] }), 'wan6（有 DNS 配置）');
 });
+
+test('reverting policy edits clears dirty state but preserves staged DHCP work', () => {
+	const { view } = policySession();
+	view.recordEdit(() => { view.mode = 'deny'; });
+	assert.ok(view.hasUnsavedEdits());
+	view.recordEdit(() => { view.mode = 'allow'; });
+	assert.equal(view.hasUnsavedEdits(), false);
+	view.recordEdit(() => { view.selections.whitelist.delete(mac); }, lan);
+	view.recordEdit(() => { view.selections.whitelist.add(mac); });
+	assert.deepEqual(view.operations, [lan]);
+});
+
+test('only the last observation age changes without repainting device rows', async () => {
+	const view = new Function('rpc', 'view', source)(
+		{ declare: () => async () => null }, { extend: m => m });
+	let paints = 0, online = {};
+	Object.assign(view, {
+		devices: { leaseError: true, online, lastSeen: { [mac]: 4 } },
+		content: { isConnected: true }, connectionError: {}, updateDeviceView() { paints++; },
+		readConnections: async () => ({ online, lastSeen: { [mac]: 5 } })
+	});
+	await view.refreshOnline();
+	assert.equal(view.devices.lastSeen[mac], 5);
+	assert.equal(paints, 0);
+	online = { [mac]: true };
+	await view.refreshOnline();
+	assert.equal(paints, 1);
+});
+
+test('rechecking synchronizes the traffic switch, clears old samples and schedules a new poll', async () => {
+	const { view, config } = policySession();
+	let enabled = false;
+	const polls = [];
+	Object.assign(view, { trafficEnabled: true, trafficSample: {}, sortKey: 'down', draw() {},
+		load: async () => [{ revision: '12', traffic_enabled: enabled }, snapshot, config, {}],
+		scheduleTraffic(delay) { polls.push([this.trafficEnabled, delay]); } });
+	await view.reloadEditor();
+	assert.equal(view.trafficSample, null);
+	assert.equal(view.sortKey, null);
+	enabled = true;
+	await view.reloadEditor();
+	await view.reloadEditor();
+	assert.deepEqual(polls, [[false, 0], [true, 0]]);
+});
+
+test('a ten-second refresh interval remains in effect after a slow sample', async () => {
+	const { view, tick } = trafficView(async () => ({ ok: true, counters: {}, time: 1, elapsed_ms: 2300 }));
+	view.trafficInterval = 10;
+	await tick(0);
+	await tick(10000);
+	assert.equal(view.slowSample, false);
+});
+
+function updatePoller() {
+	const timers = new Map();
+	const window = {
+		setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
+		clearTimeout(ms) { timers.delete(ms); }
+	};
+	const wait = new Function('rpc', 'window', source.slice(0, source.indexOf('return view.extend(')) +
+		'return waitForUpdate;')({ declare() {} }, window);
+	const controller = new AbortController(), stages = [];
+	return { timers, controller, start: read => wait(read, r => stages.push(r.stage), controller.signal), stages,
+		async tick(ms) {
+			await new Promise(resolve => setImmediate(resolve));
+			assert.ok(timers.has(ms), 'missing timer ' + ms);
+			const fn = timers.get(ms);
+			timers.delete(ms);
+			fn();
+		} };
+}
+
+test('update polling backs off while disconnected and resumes on the same job', async () => {
+	const { start, tick, timers, stages } = updatePoller();
+	let attempts = 0;
+	const pending = start(async () => {
+		if (++attempts <= 5) throw new Error('offline');
+		return attempts === 6 ? { ok: true, busy: true, stage: 'installing' } : { ok: true, version: 'new' };
+	});
+	for (const delay of [2000, 4000, 8000, 10000, 10000, 1000]) await tick(delay);
+	assert.equal((await pending).version, 'new');
+	assert.equal(stages.at(-1), 'installing');
+	assert.equal(timers.size, 0);
+});
+
+test('deadline or manual stop ends a hung update poll without retrying', async () => {
+	for (const manual of [true, false]) {
+		const { start, tick, controller, timers } = updatePoller();
+		let calls = 0;
+		const pending = start(() => { calls++; return new Promise(() => {}); });
+		if (manual) controller.abort();
+		else await tick(300000);
+		assert.equal(await pending, null);
+		assert.equal(calls, 1);
+		assert.equal(timers.size, 0);
+	}
+});
+
+test('a backend installation failure ends update polling immediately', async () => {
+	const { start, timers } = updatePoller();
+	await assert.rejects(start(async () => ({ ok: false, error: 'install failed' })), /install failed/);
+	assert.equal(timers.size, 0);
+});

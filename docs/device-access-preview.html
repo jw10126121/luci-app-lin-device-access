@@ -1294,7 +1294,7 @@
 
 const getTraffic = rpc.declare({ object: 'device_access', method: 'traffic', nobatch: true, reject: true });
 const setTraffic = rpc.declare({ object: 'device_access', method: 'set_traffic', params: ['enabled'], reject: true });
-const trafficIntervals = [1, 2, 3, 5];
+const trafficIntervals = [1, 2, 3, 5, 10];
 const trafficWaitMs = 8000;
 const trafficFailureLimit = 3;
 const policySaveDelayMs = 250;

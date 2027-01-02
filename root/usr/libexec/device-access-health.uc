@@ -102,7 +102,7 @@ function observe(s) {
 while (true) {
 	let current = snapshot();
 	let event = observe(current);
-	if (fs.writefile(runtime + '.health.tmp', describe(current)))
+	if (fs.writefile(runtime + '.health.tmp', current.now + ' ' + describe(current) + '\n'))
 		fs.rename(runtime + '.health.tmp', runtime + '.health');
 	if (event)
 		system(['/usr/libexec/rpcd/device_access', 'health', event[0], event[1]]);

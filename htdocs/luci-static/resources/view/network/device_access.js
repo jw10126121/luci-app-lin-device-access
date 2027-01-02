@@ -9,7 +9,7 @@
 
 const getTraffic = rpc.declare({ object: 'device_access', method: 'traffic', nobatch: true, reject: true });
 const setTraffic = rpc.declare({ object: 'device_access', method: 'set_traffic', params: ['enabled'], reject: true });
-const trafficIntervals = [1, 2, 3, 5];
+const trafficIntervals = [1, 2, 3, 5, 10];
 const trafficWaitMs = 8000;
 const trafficFailureLimit = 3;
 const trafficSorts = { down: '下载优先', up: '上传优先', combined: '总速优先' };
@@ -323,20 +323,49 @@ function checkReply(reply) {
 	return reply;
 }
 
-async function waitForSync(read, onJobProgress, reconnectStage = '正在重新连接路由器，等待配置结果') {
-	// An accepted job may keep running through a transient disconnect.
-	for (let attempt = 0; onJobProgress || attempt < 180; attempt++) {
-		const result = checkReply(await read().catch(error => {
-			if (!onJobProgress)
-				throw error;
-			return { ok: true, busy: true, stage: reconnectStage };
-		}));
+async function waitForSync(read) {
+	for (let attempt = 0; attempt < 180; attempt++) {
+		const result = checkReply(await read());
 		if (!result.busy)
 			return result;
-		onJobProgress?.(result);
 		await new Promise(resolve => window.setTimeout(resolve, 1000));
 	}
 	throw new Error('路由器仍在同步，请稍后刷新页面查看结果');
+}
+
+// Only stop observing the accepted job. Never resubmit or interrupt installation.
+async function waitForUpdate(read, progress, signal) {
+	let timer, finish, delay = 1000;
+	const stop = Symbol(), disconnected = Symbol();
+	const stopped = new Promise(resolve => { finish = () => resolve(stop); });
+	signal.addEventListener('abort', finish);
+	const deadline = window.setTimeout(finish, 300000);
+	try {
+		while (!signal.aborted) {
+			const result = await Promise.race([stopped, read().catch(() => disconnected)]);
+			if (result === stop)
+				return null;
+			if (result === disconnected) {
+				progress({ stage: '正在重新连接路由器，等待更新结果' });
+				delay = Math.min(delay * 2, 10000);
+			}
+			else {
+				if (!checkReply(result).busy)
+					return result;
+				progress(result);
+				delay = 1000;
+			}
+			const pause = new Promise(resolve => { timer = window.setTimeout(resolve, delay); });
+			if (await Promise.race([stopped, pause]) === stop)
+				return null;
+		}
+		return null;
+	}
+	finally {
+		window.clearTimeout(timer);
+		window.clearTimeout(deadline);
+		signal.removeEventListener('abort', finish);
+	}
 }
 
 function normalizeMac(value) {
@@ -896,10 +925,18 @@ return view.extend({
 		this.setWorking(true, '正在准备插件更新');
 		try {
 			const { job } = checkReply(await startUpdate(version));
-			const installed = await waitForSync(() => getResult(job), result => {
+			const controller = new AbortController();
+			this.progress.append(E('button', { type: 'button', class: 'btn cbi-button',
+				click: () => controller.abort() }, '停止等待（后台继续安装）'));
+			const installed = await waitForUpdate(() => getResult(job), result => {
 				if (result.stage)
 					this.showProgress(result);
-			}, '正在重新连接路由器，等待更新结果');
+			}, controller.signal);
+			if (!installed) {
+				const reason = controller.signal.aborted ? '已停止等待' : '等待更新结果已超过 5 分钟';
+				ui.addNotification(null, E('p', [reason + '。后台安装可能仍在进行，请稍后刷新页面核对版本，避免重复安装。']), 'warning');
+				return;
+			}
 			this.state.installed_version = installed.version;
 			ui.showModal('插件更新完成', [
 				E('p', [`已安装 ${installed.version}。请重新加载页面以使用新版本。`]),
@@ -1024,6 +1061,8 @@ return view.extend({
 	},
 
 	resetEditor(policy = sessionPolicy(this.config), operations = []) {
+		if (!operations.length)
+			this.savedPolicy = policy;
 		this.enabled = policy.enabled;
 		this.mode = policyMode(policy);
 		this.selections = policyLists(policy);
@@ -1051,12 +1090,16 @@ return view.extend({
 	},
 
 	recordEdit(edit, binding = null) {
-		const before = this.editorPolicy();
 		edit();
-		if (binding || !sameData(before, this.editorPolicy())) {
+		// Keep DHCP writes even if the policy was edited back to its saved value.
+		this.operations = this.operations.filter(Boolean);
+		if (binding)
 			this.operations.push(binding);
-			this.updateFooter();
-		}
+		if (!sameData(this.savedPolicy, this.editorPolicy()))
+			this.operations.push(null);
+		if (!this.hasUnsavedEdits())
+			this.saveError = null;
+		this.updateFooter();
 	},
 
 	updateActions() {
@@ -1600,10 +1643,12 @@ return view.extend({
 
 	setTrafficEnabled(enabled) {
 		this.trafficEnabled = enabled;
+		this.state.traffic_enabled = enabled;
 		this.resetTraffic();
 		if (trafficSorts[this.sortKey])
 			this.sortKey = null;
-		this.draw();
+		if (!this.working)
+			this.draw();
 		this.scheduleTraffic(0);
 	},
 
@@ -1633,6 +1678,7 @@ return view.extend({
 			class: 'cbi-input-select device-access-control', 'aria-label': '网速刷新间隔',
 			change: () => {
 				this.trafficInterval = Number(interval.value);
+				this.slowSample = false;
 				storePreference('traffic-interval', interval.value);
 				this.scheduleTraffic();
 			}
@@ -2428,6 +2474,7 @@ return view.extend({
 				this.stale = state.revision !== this.state.revision;
 				if (!this.stale)
 					this.state = state;
+				this.syncTrafficSetting(state.traffic_enabled);
 				this.devices = devices;
 			}
 		}
@@ -2466,7 +2513,7 @@ return view.extend({
 			if (!current())
 				return;
 			Object.assign(next, discovery, { leaseError: !discovery.leases });
-			const changed = Object.keys(next).some(key => !sameData(next[key], this.devices[key]));
+			const changed = Object.keys(next).some(key => key !== 'lastSeen' && !sameData(next[key], this.devices[key]));
 			Object.assign(this.devices, next, { connectionError: false });
 			this.connectionError.hidden = true;
 			if (changed)
@@ -2586,6 +2633,11 @@ return view.extend({
 		}
 	},
 
+	syncTrafficSetting(enabled) {
+		if (typeof enabled === 'boolean' && enabled !== this.trafficEnabled)
+			this.setTrafficEnabled(enabled);
+	},
+
 	async reloadEditor() {
 		const [state, devices, config, changes] = await this.load();
 		this.state = state;
@@ -2595,6 +2647,7 @@ return view.extend({
 		this.retryImport = false;
 		this.setChanges(changes);
 		this.resetEditor();
+		this.syncTrafficSetting(state.traffic_enabled);
 	},
 
 	async bindingPlan(bindings) {
